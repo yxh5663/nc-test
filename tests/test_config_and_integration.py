@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import csv
+import os
+import socket
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from adapters.base import CliCapabilities
+from adapters.sglang_benchmark import SGLangBenchmarkAdapter
+from benchmark.result_writer import CSV_FIELDS
+from orchestrator import Orchestrator
+from utils.config import load_config
+from utils.status import read_json
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ConfigAndIntegrationTests(unittest.TestCase):
+    def test_default_matrix_has_48_unique_cases(self) -> None:
+        config = load_config(ROOT / "config.sh")
+        cases = config.cases()
+        self.assertEqual(len(cases), 48)
+        self.assertEqual(len({case.key for case in cases}), 48)
+        self.assertTrue(all(case.request_rate == "inf" for case in cases))
+
+    def test_benchmark_uses_local_model_path_and_separate_served_name(self) -> None:
+        config = load_config(ROOT / "config.sh")
+        model = config.models[0]
+        adapter = SGLangBenchmarkAdapter(config, model, config.port)
+        built = adapter.build_command(config.cases()[0], ROOT / "results", "test")
+
+        self.assertEqual(
+            config.sglang_benchmark_command[1:3],
+            ("-m", "sglang.benchmark.serving"),
+        )
+        model_index = built.command.index("--model")
+        served_name_index = built.command.index("--served-model-name")
+        tokenizer_index = built.command.index("--tokenizer")
+        self.assertEqual(built.command[model_index + 1], model.model_path)
+        self.assertEqual(
+            built.command[served_name_index + 1], model.served_model_name
+        )
+        self.assertEqual(built.command[tokenizer_index + 1], model.tokenizer_path)
+
+        # Older benchmark CLIs have no --served-model-name.  Capability probing
+        # must omit it while retaining the local path passed to --model.
+        legacy_options = frozenset(
+            part
+            for part in built.command
+            if part.startswith("--") and part != "--served-model-name"
+        )
+        adapter.capabilities = CliCapabilities(
+            config.sglang_benchmark_command,
+            True,
+            legacy_options,
+            "legacy help",
+        )
+        legacy = adapter.build_command(config.cases()[0], ROOT / "results", "test")
+        self.assertNotIn("--served-model-name", legacy.command)
+        legacy_model_index = legacy.command.index("--model")
+        self.assertEqual(legacy.command[legacy_model_index + 1], model.model_path)
+
+    def test_mock_full_lifecycle_and_resume_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {
+                "NC_TEST_ARTIFACT_ROOT": directory,
+                "NC_TEST_PYTHON": sys.executable,
+            }
+            with patch.dict(os.environ, environment, clear=False):
+                config = load_config(ROOT / "tests" / "config.mock.sh")
+                self.assertEqual(
+                    config.runtime_environment()["NC_FAKE_ENV"], "configured"
+                )
+                self.assertEqual(
+                    config.runtime_environment()["HF_TOKEN"],
+                    "do-not-print-this-token",
+                )
+                orchestrator = Orchestrator(config)
+                result = orchestrator.run_model(config.models[0])
+                self.assertEqual(result.final_status, "completed", result.error)
+                self.assertEqual(result.completed_cases, 1)
+                manifest, model, paths = orchestrator._load_resume(result.run_id)
+                resumed = orchestrator.run_model(
+                    model, resume_manifest=manifest, resume_paths=paths
+                )
+
+            self.assertEqual(resumed.final_status, "completed")
+            with result.csv_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+            self.assertEqual(tuple(rows[0]), CSV_FIELDS)
+            self.assertEqual(len(rows), 2, "resume 不应重复写入 CSV")
+            manifest_payload = read_json(paths.manifest_path)
+            status_payload = read_json(paths.status_path)
+            pid_payload = read_json(paths.pid_path)
+            self.assertEqual(manifest_payload["final_status"], "completed")
+            self.assertEqual(status_payload["stage"], "completed")
+            self.assertEqual(pid_payload["status"], "stopped")
+            self.assertEqual(manifest_payload["resume_count"], 1)
+            configured_env = manifest_payload["environment"][
+                "configured_environment"
+            ]
+            self.assertEqual(configured_env["NC_FAKE_ENV"], "configured")
+            self.assertTrue(configured_env["HF_TOKEN"]["redacted"])
+            self.assertNotIn(
+                "do-not-print-this-token",
+                paths.manifest_path.read_text(encoding="utf-8"),
+            )
+            with socket.socket() as sock:
+                sock.settimeout(1)
+                self.assertNotEqual(sock.connect_ex(("127.0.0.1", manifest_payload["actual_port"])), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

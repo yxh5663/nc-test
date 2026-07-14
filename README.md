@@ -1,0 +1,547 @@
+# 大模型推理性能自动化测试系统
+
+本项目把原有的三个手工脚本工程化为一个可运行、可恢复、可扩展的推理性能测试闭环。当前正式 adapter 支持单机 CUDA/ROCm 配置入口下的 SGLang 和 OpenAI-compatible API；服务启动、完全就绪检测、预热、测试矩阵遍历、指标解析、CSV 持久化、失败记录、状态更新及服务回收均由主控程序完成。
+
+默认入口只有一个，正式任务会通过 `nohup` 转入后台并立即返回 PID 和日志路径：
+
+```bash
+bash start.sh
+```
+
+原始脚本没有删除，完整参考副本位于 `legacy/`，工作区根目录中的原文件也保持不变。
+
+## 工作流程
+
+```text
+读取 config.sh
+  -> 校验模型、tokenizer、GPU、端口、目录和当前 SGLang CLI
+  -> 为当前模型创建 run_id、manifest、状态文件和配置快照
+  -> 在独立进程会话中启动 SGLang，记录 PID/PGID
+  -> 轮询健康端点与 /v1/models，连续稳定后执行最小生成
+  -> 执行独立预热请求
+  -> 逐个运行测试矩阵中的 benchmark
+  -> 优先解析 JSON/JSONL，否则按字段名解析文本日志
+  -> 每个有效组合立即写入并 fsync CSV；失败写入 JSONL
+  -> 仅终止本任务记录的进程组
+  -> 原子更新最终状态与 manifest
+  -> 多模型时再顺序处理下一个模型
+```
+
+不会使用 `pkill`、`killall` 或模糊命令行匹配，也不会终止占用目标端口的其他服务。
+
+## 目录结构
+
+```text
+.
+├── start.sh                       # 唯一 Shell 入口，正式任务默认后台运行
+├── config.sh                      # 唯一配置来源
+├── orchestrator.py                # 生命周期主控和 resume
+├── requirements.txt               # 标准库说明
+├── adapters/
+│   ├── base.py                    # CLI 能力探测和 adapter 公共契约
+│   ├── sglang_server.py           # 服务命令、就绪检测、预热
+│   └── sglang_benchmark.py        # benchmark 能力探测和命令构造
+├── benchmark/
+│   ├── metrics.py                 # 规范化指标模型
+│   ├── parser.py                  # JSON/JSONL 与文本解析
+│   ├── runner.py                  # 超时、取消和流式日志
+│   └── result_writer.py           # CSV/JSONL 可靠写入
+├── utils/
+│   ├── config.py                  # Bash 配置加载、类型和矩阵校验
+│   ├── config_dump.sh             # Bash 数组安全导出
+│   ├── environment.py             # 环境检查与硬件信息采集
+│   ├── process.py                 # PID/PGID 进程组管理
+│   ├── naming.py                  # 文件名安全化和路径规则
+│   ├── status.py                  # 原子 JSON 状态写入
+│   └── logging.py                 # 日志配置
+├── tests/
+│   ├── fakes/fake_sglang.py       # 无 GPU 的 OpenAI API/benchmark 假实现
+│   ├── config.mock.sh             # 最小模拟配置
+│   └── test_*.py                  # 单元和完整闭环测试
+├── legacy/                        # 三个原始脚本副本
+├── runtime/{launcher,pids,status}/# 主控 PID、服务 PID 与任务状态
+├── logs/{orchestrator,server,benchmark}/ # 主控、服务和压测日志
+├── results/                       # 按模型隔离的 CSV 和 failures JSONL
+└── manifests/                     # manifest 与实际配置快照
+```
+
+`runtime/`、`logs/`、`results/` 和 `manifests/` 在真实执行时按需创建；dry-run 不创建任何文件。
+
+## 环境与安装
+
+推荐 Linux、Bash 4.3+、Python 3.10+、可用的 CUDA 驱动，以及与模型兼容的 SGLang/PyTorch。项目自身只使用 Python 标准库，不需要额外安装 `requests`、`numpy`、`psutil` 等包。
+
+在已有推理环境中确认：
+
+```bash
+python3 -c 'import sglang, torch; print(sglang.__version__, torch.__version__)'
+sglang serve --help
+python3 -m sglang.benchmark.serving --help
+```
+
+SGLang 本身应按目标 GPU、CUDA/PyTorch 和模型要求单独安装。系统不会静默假设某一固定 SGLang 版本：validate 和真实运行会读取两个 CLI 的 `--help`，在候选参数名中选择当前版本支持的名称。关键参数（尤其 request rate）无法表达时任务直接配置失败。
+
+## 配置模型
+
+所有配置只修改 `config.sh`。一个模型至少需要加入 `MODELS` 和各关联数组：
+
+```bash
+QWEN35_FP8_KEY="Qwen3.5-27B-FP8"
+ANOTHER_MODEL_KEY="Another-Model"
+
+MODELS=(
+    "${QWEN35_FP8_KEY}"
+    "${ANOTHER_MODEL_KEY}"
+)
+
+declare -A MODEL_DISPLAY_NAMES=(
+    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
+    ["${ANOTHER_MODEL_KEY}"]="另一个模型"
+)
+declare -A MODEL_PATHS=(
+    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
+    ["${ANOTHER_MODEL_KEY}"]="/data2/another-model"
+)
+declare -A TOKENIZER_PATHS=(
+    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
+    ["${ANOTHER_MODEL_KEY}"]="/data2/another-tokenizer"
+)
+declare -A SERVED_MODEL_NAMES=(
+    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
+    ["${ANOTHER_MODEL_KEY}"]="another-served-name"
+)
+```
+
+每增加一个模型，就在每个模型关联数组中增加一行同 key 的配置；`MODELS` 中的顺序就是测试顺序。完整双模型写法示例：
+
+```bash
+QWEN35_FP8_KEY="Qwen3.5-27B-FP8"
+MODEL_B_KEY="Model-B"
+
+MODELS=(
+    "${QWEN35_FP8_KEY}"
+    "${MODEL_B_KEY}"
+)
+
+declare -A MODEL_DISPLAY_NAMES=(
+    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
+    ["${MODEL_B_KEY}"]="Model-B"
+)
+declare -A MODEL_PATHS=(
+    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
+    ["${MODEL_B_KEY}"]="/data2/Model-B"
+)
+declare -A TOKENIZER_PATHS=(
+    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
+    ["${MODEL_B_KEY}"]="/data2/Model-B"
+)
+declare -A SERVED_MODEL_NAMES=(
+    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
+    ["${MODEL_B_KEY}"]="model-b"
+)
+declare -A MODEL_TP=(
+    ["${QWEN35_FP8_KEY}"]="8"
+    ["${MODEL_B_KEY}"]="4"
+)
+declare -A MODEL_PP=(
+    ["${QWEN35_FP8_KEY}"]="1"
+    ["${MODEL_B_KEY}"]="1"
+)
+declare -A MODEL_DP=(
+    ["${QWEN35_FP8_KEY}"]="1"
+    ["${MODEL_B_KEY}"]="1"
+)
+declare -A MODEL_EP=(
+    ["${QWEN35_FP8_KEY}"]="8"
+    ["${MODEL_B_KEY}"]="1"
+)
+declare -A MODEL_REASONING_PARSER=(
+    ["${QWEN35_FP8_KEY}"]="qwen3"
+    ["${MODEL_B_KEY}"]=""
+)
+declare -A MODEL_TOOL_CALL_PARSER=(
+    ["${QWEN35_FP8_KEY}"]="qwen3_coder"
+    ["${MODEL_B_KEY}"]=""
+)
+declare -A MODEL_EXTRA_ARGS=(
+    ["${QWEN35_FP8_KEY}"]="--mamba-scheduler-strategy extra_buffer"
+    ["${MODEL_B_KEY}"]=""
+)
+```
+
+示例中的 Model-B 并行度、parser 和额外参数只是写法演示，必须根据实际模型和当前 SGLang 版本调整。
+
+四类名称互不混用：
+
+- `MODELS` 的元素是稳定配置 key。
+- `MODEL_DISPLAY_NAMES` 是 CSV 与界面使用的显示名，可显式覆盖。
+- `MODEL_PATHS` 是权重路径。
+- `SERVED_MODEL_NAMES` 是 OpenAI API 中的模型 ID。
+- `TOKENIZER_PATHS` 可与权重路径不同；未配置时回退到全局 `TOKENIZER_PATH`，再回退到模型路径。
+- 文件和目录使用经过安全化的显示名，不会把模型路径中的 `/`、空格或特殊字符直接作为目录层级。
+
+如果 `MODEL_PATHS` 未给某个 key 配值，而 `MODELS` 元素本身是路径，系统会从该路径末段推导默认模型名。建议生产配置仍显式填写所有映射，便于复现。
+
+多模型严格顺序执行：加载 A、测试 A、停止 A，再加载和测试 B；不会默认同时占用 GPU。
+
+## TP、PP、DP、EP 与模型选项
+
+```bash
+declare -A MODEL_TP=(["Qwen3.5-27B-FP8"]="8")
+declare -A MODEL_PP=(["Qwen3.5-27B-FP8"]="1")
+declare -A MODEL_DP=(["Qwen3.5-27B-FP8"]="1")
+declare -A MODEL_EP=(["Qwen3.5-27B-FP8"]="8")
+```
+
+结果统一记录为 `DP1_PP1_TP8_EP8`。程序检查每个维度均为正整数，并用最大并行维度作为最低可见设备数下界。SGLang 的 DP/PP 进程拓扑会随版本和模式变化，程序不会武断地把所有维度简单相乘；当 DP 或 PP 非 1 时会给出明确拓扑警告，最终以当前 SGLang worker 初始化为准。EP 大于 1 时还会提醒确认 MoE/专家并行兼容性。
+
+解析器和工具调用参数必须按模型配置，不能全局硬编码：
+
+```bash
+declare -A MODEL_REASONING_PARSER=(["Qwen3.5-27B-FP8"]="qwen3")
+declare -A MODEL_TOOL_CALL_PARSER=(["Qwen3.5-27B-FP8"]="qwen3_coder")
+declare -A MODEL_EXTRA_ARGS=(
+    ["Qwen3.5-27B-FP8"]="--mamba-scheduler-strategy extra_buffer ..."
+)
+```
+
+`MODEL_EXTRA_ARGS` 使用 shell 风格引号解析，并对其中每个 `--option` 做当前服务 CLI 能力校验。全局的 speculative、symmetric memory、radix cache、CUDA Graph、dtype、quantization、remote code 和 chat template 配置仅在有效时加入；空值绝不生成空参数。若 extra args 已包含同一开关，全局构造器不会重复加入。
+
+## GPU、显存和端口
+
+CUDA 示例：
+
+```bash
+GPU_BACKEND="cuda"
+GPU_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+GPU_MEMORY_FRACTION="0.75"
+PYTORCH_ALLOC_CONF="expandable_segments:True"
+```
+
+CUDA 模式自动设置 `CUDA_VISIBLE_DEVICES` 与 `PYTORCH_CUDA_ALLOC_CONF`；`GPU_BACKEND=rocm` 或 `hip` 时改设 `HIP_VISIBLE_DEVICES` 与 `PYTORCH_HIP_ALLOC_CONF`。`cpu` 仅用于模拟测试。
+
+其他运行环境变量也统一写在 `config.sh` 的 `ENV_VARS`：
+
+```bash
+declare -A ENV_VARS=(
+    ["HF_ENDPOINT"]="https://hf-mirror.com"
+    ["HF_HOME"]="/data1/huggingface-cache"
+    ["NCCL_DEBUG"]="WARN"
+    ["TOKENIZERS_PARALLELISM"]="false"
+)
+```
+
+这些变量会同时传给服务 CLI 的 `--help` 能力探测、SGLang 服务和 benchmark，避免三个阶段环境不一致。`CUDA_VISIBLE_DEVICES`、`HIP_VISIBLE_DEVICES` 和 PyTorch allocator 变量属于保留项，必须使用上面的专用配置，不能在 `ENV_VARS` 重复覆盖。名称包含 token、secret、password、key、credential、authorization 或 proxy 的变量在 dry-run 和 manifest 中只保存脱敏标记与 SHA-256，不输出真实值；实际子进程仍收到原值。不要把包含密钥的 `config.sh` 提交到公共仓库。
+
+服务监听和客户端访问必须分开：
+
+```bash
+SERVER_HOST="0.0.0.0"
+CLIENT_HOST="127.0.0.1"
+PORT="30003"
+AUTO_FIND_PORT="false"
+```
+
+`SERVER_HOST` 只传给服务，健康检查和 benchmark 始终使用 `CLIENT_HOST`。配置加载器拒绝客户端使用 `0.0.0.0` 或 `::`。端口被占用且 `AUTO_FIND_PORT=false` 时明确失败，不杀占用进程；设为 `true` 时为本次运行选择空闲端口，并在 manifest 记录实际端口。
+
+## 测试 IO、request rate、并发和请求数
+
+输入输出 token 长度由 `input:output` 对组成：
+
+```bash
+TEST_IO_PAIRS=(
+    "1024:1024"
+    "2048:2048"
+    "3500:1500"
+)
+```
+
+请求速率和最大并发可分别配置多个值：
+
+```bash
+REQUEST_RATES=("1" "5" "10" "inf")
+MAX_CONCURRENCIES=("1" "8" "16" "32" "64")
+```
+
+`inf` 会作为 `--request-rate inf` 真正传给 benchmark，绝不只写入文件名。当前版本没有 `--request-rate` 或等价参数时，该配置被拒绝，不会静默降级。
+
+固定请求数：
+
+```bash
+NUM_PROMPTS_MODE="fixed"
+NUM_PROMPTS_FIXED="100"
+```
+
+随并发放大请求数：
+
+```bash
+NUM_PROMPTS_MODE="multiplier"
+NUM_PROMPTS_MULTIPLIER="5"
+```
+
+第二种模式使用 `num_prompts = max_concurrency * NUM_PROMPTS_MULTIPLIER`。每个 `(input, output, request_rate, max_concurrency, num_prompts)` 组合唯一，重复矩阵会在启动前失败。默认配置为 6 组 IO × 1 个 request rate × 8 个并发，共 48 组，复现原 `run_client.sh` 行为。
+
+`IGNORE_EOS=false` 表示允许模型因 EOS 提前结束，对应当前 SGLang 的 `--disable-ignore-eos`；这样避免了原配置的双重否定歧义。
+
+## 命令用法
+
+完整运行：
+
+```bash
+bash start.sh
+```
+
+命令会立即输出类似：
+
+```text
+后台测试任务已启动。
+主控 PID: 12345
+主控日志: .../logs/orchestrator/orchestrator_2026-07-14-10-00-00_shell12300.log
+PID 文件: .../runtime/launcher/orchestrator_2026-07-14-10-00-00_shell12300.pid
+```
+
+主控使用 `nohup`，标准输入连接 `/dev/null`，标准输出和错误重定向到独立主控日志，因此 SSH 会话断开后任务继续运行。需要前台调试真实任务时使用：
+
+```bash
+bash start.sh --foreground
+```
+
+查看后台主控日志时使用启动命令实际打印的文件路径：
+
+```bash
+tail -f logs/orchestrator/orchestrator_<启动标识>.log
+```
+
+安全停止后台任务，应向打印出来的主控 PID 发送 SIGTERM：
+
+```bash
+kill -TERM "$(cat runtime/launcher/orchestrator_<启动标识>.pid)"
+```
+
+主控收到 SIGTERM 后会更新状态，并只停止本任务记录的模型服务进程组。不要直接使用 SIGKILL，除非主控的正常清理流程已经失效。
+
+只运行一个模型：
+
+```bash
+bash start.sh --model Qwen3.5-27B-FP8
+```
+
+查看全部配置、服务命令、48 个测试组合、benchmark 命令和输出路径，不启动服务也不写文件：
+
+```bash
+bash start.sh --dry-run
+```
+
+`--dry-run`、`--validate-only` 和 `--help` 始终以前台方式运行，便于直接查看输出。
+
+只执行模型/tokenizer、GPU、端口、Python、SGLang、benchmark CLI、参数兼容性和输出权限检查：
+
+```bash
+bash start.sh --validate-only
+```
+
+Python 入口等价：
+
+```bash
+python3 orchestrator.py --config config.sh
+python3 orchestrator.py --dry-run
+python3 orchestrator.py --validate-only
+python3 orchestrator.py --model Qwen3.5-27B-FP8
+```
+
+## 服务完全就绪机制
+
+服务由 `subprocess.Popen(..., start_new_session=True)` 在后台独立进程会话启动。系统保存 PID、PGID、命令、模型、Host、Port、日志和启动时间，不使用固定 `sleep 300`。
+
+就绪条件全部满足后才进入正式测试：
+
+1. 服务进程仍存活。
+2. `/health` 或 `/health_generate` 可连接并返回成功。
+3. `/v1/models` 返回本任务配置的 served model、模型路径或其路径末段。
+4. 连续 `HEALTH_STABLE_COUNT` 次健康检查成功。
+5. `/v1/chat/completions` 或 `/v1/completions` 最小请求成功。
+6. 生成响应包含非空内容。
+
+等待期间持续扫描服务日志末尾，提前识别 CUDA/HIP OOM、KV Cache 不足、模型或 tokenizer 路径错误、权重加载失败、CLI 参数不兼容、GPU 数不足、NCCL/RCCL 错误、worker 崩溃和端口占用。识别到明确错误即停止等待。
+
+正式测试前执行 `WARMUP_REQUESTS` 次短生成。预热写入独立的 `*_warmup.jsonl`，不进入正式 CSV；任何预热失败都会阻止 benchmark。
+
+## 指标解析与 CSV
+
+每个模型、每次运行只有一个 CSV：
+
+```text
+results/<安全模型名>/<安全模型名>_YYYY-MM-DD-HH-MM-SS.csv
+```
+
+字段和顺序固定为：
+
+```text
+model,并行模式(dp/pp/tp/ep),input,output,request_rate,max_concurrency,num_prompts,Peak_concurrent_requests,duration_s,rps,generate_throughput_tok_s,total_throughput_tok_s,Peak_output_token_throughput,mean_ttft_ms,p95_ttft_ms,p99_ttft_ms,mean_tpot_ms,p95_tpot_ms,p99_tpot_ms,mean_itl_ms,p95_itl_ms,p99_itl_ms
+```
+
+含义如下：
+
+- `model`：显示名；`并行模式(dp/pp/tp/ep)`：如 `DP1_PP1_TP8_EP8`。
+- `input`、`output`：配置的随机输入和输出 token 长度。
+- `request_rate`：实际传给 benchmark 的速率。
+- `max_concurrency`、`num_prompts`：配置并发和本组请求数。
+- `Peak_concurrent_requests`：benchmark 实测峰值，不会用 Successful requests 冒充。
+- `duration_s`、`rps`：持续时间和请求吞吐。
+- `generate_throughput_tok_s`、`total_throughput_tok_s`：输出及总 token 吞吐。
+- `Peak_output_token_throughput`：峰值输出 token 吞吐。
+- `mean/p95/p99_ttft_ms`：首 token 延迟。
+- `mean/p95/p99_tpot_ms`：每输出 token 时间。
+- `mean/p95/p99_itl_ms`：token 间延迟。
+
+如果当前 benchmark 支持 `--save-result` 和 `--result-filename`，原始 JSON/JSONL 优先保存在 `logs/benchmark/<模型>/raw/` 并作为权威指标来源。没有结构化能力时，文本解析器按完整字段名和正则读取，兼容 `Mean TTFT (ms): 123.45`、`Mean TTFT: 123.45` 和 `Mean TTFT (ms) 123.45`，不依赖空格列位。
+
+持续时间、RPS、输出/总吞吐以及 mean TTFT/TPOT/ITL 是有效行的核心指标；缺少时组合记录为解析失败，不写伪造的 0。当前版本未输出的非核心 percentile/peak 字段保持空白，并在 failures JSONL 中记录 `optional_metrics_missing` 诊断。
+
+CSV 使用标准库 `csv`，UTF-8 编码。每组成功后立即打开追加、flush 并 `fsync`，中途终止不会丢失之前完成的组合。
+
+## 日志、状态、失败和 manifest
+
+后台主控自身的综合日志位于：
+
+```text
+logs/orchestrator/orchestrator_<启动时间>_shell<Shell PID>.log
+```
+
+它记录模型切换、生命周期阶段、错误以及启用 `STREAM_OUTPUT=true` 时的 benchmark 控制台输出。模型服务和每个测试组合仍使用下述独立日志，便于定位问题。
+
+日志命名包含模型、完整并行模式、request rate、并发、IO 与时间：
+
+```text
+logs/benchmark/<模型>/
+  <模型>_DP1_PP1_TP8_EP8_Rinf_C32_IN2048_OUT1024_<时间>.log
+logs/benchmark/<模型>/raw/
+logs/server/<模型>/
+  <模型>_DP1_PP1_TP8_EP8_<时间>_server.log
+```
+
+预热日志为：
+
+```text
+logs/server/<模型>/<run_id>_warmup.jsonl
+```
+
+模型端口只在该模型的服务启动至测试结束期间监听。每个模型完成后服务会被关闭；多模型场景切换时先关闭上一个模型，全部任务结束后端口不再占用，无需人工一直开着端口。
+
+失败组合追加到：
+
+```text
+results/<模型>/<run_id>_failures.jsonl
+```
+
+记录模型、完整组合、错误类型、错误消息、返回码、命令、日志路径、时间和当时服务是否存活。`FAIL_FAST=false` 时普通组合失败后继续下一组；服务死亡属于不可恢复错误，会立即结束当前模型。`FAIL_FAST=true` 时第一组失败后停止当前模型剩余组合。失败不会向正式 CSV 写入虚假数据。
+
+Web/Agent 可读取：
+
+```text
+runtime/status/<run_id>.json
+```
+
+阶段包括 `validating`、`starting`、`health_check`、`warming_up`、`benchmarking`、`stopping`、`completed`、`failed` 和 `cancelled`。状态先写同目录临时文件、flush/fsync，再 `os.replace` 原子覆盖，读者不会看到半个 JSON。
+
+`manifests/<run_id>.json` 保存模型和 tokenizer、served name、框架与版本、Python/PyTorch、CUDA/ROCm、GPU、主机、OS、CPU、内存、并行参数、显存比例、上下文长度、完整启动命令、测试矩阵、开始/结束时间、全部输出路径、成功/失败数和最终状态。实际使用的配置同时复制到：
+
+```text
+manifests/<run_id>_config.sh
+```
+
+## 中断、超时和服务回收
+
+Ctrl+C、SIGINT、SIGTERM、Python 异常、benchmark 超时、服务提前退出都会进入同一清理路径：
+
+1. 已完成 CSV 行此前已经 flush/fsync。
+2. 更新任务状态和错误信息。
+3. 向本次 `start_new_session` 创建且记录的 PGID 发送 SIGTERM。
+4. 等待 `STOP_TIMEOUT_S`。
+5. 仍不退出时只向该 PGID 发送 SIGKILL。
+6. 清零状态中的运行 PID，并写入最终 manifest。
+
+Windows 模拟测试使用记录的 PID；Linux 生产环境使用 PGID。无论哪种方式都不会做全局 SGLang/Python 进程匹配。
+
+## 恢复中断任务
+
+显式恢复：
+
+```bash
+bash start.sh --resume <run_id>
+# 或
+python3 orchestrator.py --resume <run_id>
+```
+
+也可以设 `RESUME=true`，系统会查找指定模型最近的未完成任务；生产自动化更推荐显式 run_id。
+
+恢复时读取历史 manifest、状态、CSV 和配置快照，逐字段比较模型、路径、served name、TP/PP/DP/EP、GPU、服务参数、benchmark 参数及完整测试矩阵。存在实质差异会拒绝恢复并列出差异。通过后从 CSV 构建已完成 key 集合，跳过成功组合，从第一个未完成组合继续，且拒绝重复写入。如果 CSV 已包含全部组合，不启动服务，直接完成恢复。
+
+## 常见故障
+
+### CUDA OOM
+
+依次考虑降低 `GPU_MEMORY_FRACTION`、最大并发、输入/输出长度或 `MAX_MODEL_LEN`，确认其他进程的显存占用，并检查量化/dtype 是否符合模型。不要用全局 kill 清理共享机器。
+
+### KV Cache 不足
+
+减小输入/输出长度、并发或上下文上限；必要时增加 TP/GPU。`DISABLE_RADIX_CACHE=true` 会影响缓存行为，应按目标场景评估，不要机械复制默认值。
+
+### CLI 参数不兼容
+
+先运行：
+
+```bash
+sglang serve --help
+python3 -m sglang.benchmark.serving --help
+```
+
+项目会自动处理一组已知等价名称，例如 TP、显存比例、最大模型长度和 request rate；无法对应的 `MODEL_EXTRA_ARGS` 会明确失败。升级 SGLang 后先执行 `--validate-only` 和 `--dry-run`，检查 manifest 中的框架版本和最终命令。
+
+### 模型接口健康但生成失败
+
+检查 served model name、chat template、reasoning/tool parser 与模型类型。完全就绪判定包含真实生成，所以不会在这种状态下进入长时间 benchmark。
+
+## 测试与验收
+
+Shell 和 Python 静态检查：
+
+```bash
+bash -n start.sh
+bash -n config.sh
+bash -n utils/config_dump.sh
+python3 -m compileall .
+```
+
+无 GPU 的单元及完整模拟闭环：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+模拟测试会在临时目录启动一个只监听 `127.0.0.1` 的假 OpenAI-compatible 服务，执行就绪检查、最小生成、预热、含结构化结果的 benchmark、CSV/manifest/status 写入、PID 回收和 resume 跳过；不会加载真实模型或使用 GPU。
+
+生产配置预检查：
+
+```bash
+bash start.sh --dry-run
+bash start.sh --validate-only
+```
+
+只有目标机具备模型、GPU 和 SGLang 时，才执行最小真实测试。可先临时把矩阵改成：
+
+```bash
+TEST_IO_PAIRS=("128:32")
+REQUEST_RATES=("1")
+MAX_CONCURRENCIES=("1")
+NUM_PROMPTS_MODE="fixed"
+NUM_PROMPTS_FIXED="2"
+```
+
+## 扩展 vLLM、其他框架与 Web API
+
+新增 vLLM 时保持主控不变：实现 `adapters/vllm_server.py` 和 `adapters/vllm_benchmark.py`，分别负责 CLI 能力探测、服务命令、健康/生成协议及 benchmark 命令，然后按 `FRAMEWORK` 注册 adapter。规范化输出仍使用 `BenchmarkMetrics`，CSV、状态、失败、进程和恢复模块无需复制。
+
+TensorRT-LLM、LMDeploy、ROCm/HIP 或多机模式也应遵循同一边界：框架 adapter 处理框架差异，环境模块处理硬件，主控只消费统一接口。多机实现还需引入每节点进程身份、协调状态和安全回收，不应复用单机 PGID 假设。
+
+接入 Web API 时，可在独立 API 层调用 `Orchestrator` 或把每个 run 放入任务队列；前端轮询原子的 `runtime/status/<run_id>.json`，展示 `current_case`、完成/失败数和 PID。停止接口只设置任务的取消事件或向其已记录进程发信号，不能接受任意 PID。结果页读取 manifest、CSV 和 failures JSONL。若并发创建任务，需要再加入端口/GPU 资源锁和 run_id 分配锁。

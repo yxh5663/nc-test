@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+
+MODELS=("fake")
+declare -A MODEL_DISPLAY_NAMES=(["fake"]="Fake Model / Test")
+declare -A MODEL_PATHS=(["fake"]=".")
+declare -A TOKENIZER_PATHS=(["fake"]=".")
+declare -A SERVED_MODEL_NAMES=(["fake"]="fake-model")
+declare -A MODEL_TP=(["fake"]="1")
+declare -A MODEL_PP=(["fake"]="1")
+declare -A MODEL_DP=(["fake"]="1")
+declare -A MODEL_EP=(["fake"]="1")
+declare -A MODEL_REASONING_PARSER=(["fake"]="")
+declare -A MODEL_TOOL_CALL_PARSER=(["fake"]="")
+declare -A MODEL_EXTRA_ARGS=(["fake"]="")
+
+FRAMEWORK="sglang"
+GPU_BACKEND="cpu"
+GPU_VISIBLE_DEVICES=""
+GPU_MEMORY_FRACTION="0.5"
+PYTORCH_ALLOC_CONF=""
+declare -A ENV_VARS=(
+    ["NC_FAKE_ENV"]="configured"
+    ["HF_TOKEN"]="do-not-print-this-token"
+)
+SERVER_HOST="127.0.0.1"
+CLIENT_HOST="127.0.0.1"
+PORT="39491"
+AUTO_FIND_PORT="true"
+MAX_MODEL_LEN=""
+STARTUP_TIMEOUT_S="10"
+HEALTH_CHECK_INTERVAL_S="0.1"
+HEALTH_STABLE_COUNT="2"
+REQUEST_TIMEOUT_S="10"
+STOP_TIMEOUT_S="3"
+WARMUP_REQUESTS="1"
+ENABLE_SPECULATIVE="false"
+SPECULATIVE_ALGORITHM=""
+SPECULATIVE_NUM_STEPS=""
+SPECULATIVE_EAGLE_TOPK=""
+SPECULATIVE_NUM_DRAFT_TOKENS=""
+ENABLE_SYMM_MEM="false"
+DISABLE_RADIX_CACHE="false"
+CUDA_GRAPH_MAX_BS=""
+DTYPE=""
+QUANTIZATION=""
+TRUST_REMOTE_CODE="false"
+CHAT_TEMPLATE=""
+BENCHMARK_BACKEND="sglang"
+DATASET_NAME="random-ids"
+RANDOM_RANGE_RATIO="1"
+IGNORE_EOS="false"
+TOKENIZER_PATH=""
+SEED="42"
+STREAM_OUTPUT="false"
+TEST_IO_PAIRS=("128:32")
+REQUEST_RATES=("1")
+MAX_CONCURRENCIES=("1")
+NUM_PROMPTS_MODE="fixed"
+NUM_PROMPTS_FIXED="2"
+NUM_PROMPTS_MULTIPLIER="5"
+FAIL_FAST="false"
+RESUME="false"
+AUTO_FIND_PORT="true"
+PYTHON_EXE="${NC_TEST_PYTHON:-python}"
+SGLANG_SERVER_COMMAND="\"${PYTHON_EXE}\" fakes/fake_sglang.py serve"
+SGLANG_BENCHMARK_COMMAND="\"${PYTHON_EXE}\" fakes/fake_sglang.py bench"
+ARTIFACT_ROOT="${NC_TEST_ARTIFACT_ROOT:-.artifacts}"

@@ -1,0 +1,689 @@
+"""Load and validate the Bash configuration without duplicating its values."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+from utils.naming import safe_component
+
+
+class ConfigError(ValueError):
+    """Raised when config.sh contains an invalid or incompatible value."""
+
+
+@dataclass(frozen=True, order=True)
+class BenchmarkCase:
+    input_len: int
+    output_len: int
+    request_rate: str
+    max_concurrency: int
+    num_prompts: int
+
+    @property
+    def key(self) -> tuple[int, int, str, int, int]:
+        return (
+            self.input_len,
+            self.output_len,
+            normalize_request_rate(self.request_rate),
+            self.max_concurrency,
+            self.num_prompts,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "input": self.input_len,
+            "output": self.output_len,
+            "request_rate": self.request_rate,
+            "max_concurrency": self.max_concurrency,
+            "num_prompts": self.num_prompts,
+        }
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    key: str
+    display_name: str
+    model_path: str
+    tokenizer_path: str
+    served_model_name: str
+    tp: int
+    pp: int
+    dp: int
+    ep: int
+    reasoning_parser: str
+    tool_call_parser: str
+    extra_args: tuple[str, ...]
+
+    @property
+    def parallel_mode(self) -> str:
+        return f"DP{self.dp}_PP{self.pp}_TP{self.tp}_EP{self.ep}"
+
+    def compatibility_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "display_name": self.display_name,
+            "model_path": self.model_path,
+            "tokenizer_path": self.tokenizer_path,
+            "served_model_name": self.served_model_name,
+            "tp": self.tp,
+            "pp": self.pp,
+            "dp": self.dp,
+            "ep": self.ep,
+            "reasoning_parser": self.reasoning_parser,
+            "tool_call_parser": self.tool_call_parser,
+            "extra_args": list(self.extra_args),
+        }
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    config_path: Path
+    artifact_root: Path
+    models: tuple[ModelConfig, ...]
+    framework: str
+    gpu_backend: str
+    gpu_visible_devices: str
+    gpu_memory_fraction: float
+    pytorch_alloc_conf: str
+    extra_env_vars: tuple[tuple[str, str], ...]
+    server_host: str
+    client_host: str
+    port: int
+    auto_find_port: bool
+    max_model_len: int | None
+    startup_timeout_s: float
+    health_check_interval_s: float
+    health_stable_count: int
+    request_timeout_s: float
+    stop_timeout_s: float
+    warmup_requests: int
+    enable_speculative: bool
+    speculative_algorithm: str
+    speculative_num_steps: int | None
+    speculative_eagle_topk: int | None
+    speculative_num_draft_tokens: int | None
+    enable_symm_mem: bool
+    disable_radix_cache: bool
+    cuda_graph_max_bs: int | None
+    dtype: str
+    quantization: str
+    trust_remote_code: bool
+    chat_template: str
+    benchmark_backend: str
+    dataset_name: str
+    random_range_ratio: float
+    ignore_eos: bool
+    seed: int
+    stream_output: bool
+    test_io_pairs: tuple[tuple[int, int], ...]
+    request_rates: tuple[str, ...]
+    max_concurrencies: tuple[int, ...]
+    num_prompts_mode: str
+    num_prompts_fixed: int
+    num_prompts_multiplier: int
+    fail_fast: bool
+    resume: bool
+    sglang_server_command: tuple[str, ...]
+    sglang_benchmark_command: tuple[str, ...]
+
+    @property
+    def visible_device_ids(self) -> tuple[str, ...]:
+        return tuple(
+            part.strip()
+            for part in self.gpu_visible_devices.split(",")
+            if part.strip()
+        )
+
+    def cases(self) -> tuple[BenchmarkCase, ...]:
+        cases: list[BenchmarkCase] = []
+        for input_len, output_len in self.test_io_pairs:
+            for request_rate in self.request_rates:
+                for concurrency in self.max_concurrencies:
+                    num_prompts = (
+                        self.num_prompts_fixed
+                        if self.num_prompts_mode == "fixed"
+                        else concurrency * self.num_prompts_multiplier
+                    )
+                    cases.append(
+                        BenchmarkCase(
+                            input_len=input_len,
+                            output_len=output_len,
+                            request_rate=request_rate,
+                            max_concurrency=concurrency,
+                            num_prompts=num_prompts,
+                        )
+                    )
+        keys = [case.key for case in cases]
+        if len(keys) != len(set(keys)):
+            raise ConfigError("测试矩阵中存在重复组合")
+        return tuple(cases)
+
+    def runtime_environment(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env.update(self.configured_environment())
+        return env
+
+    def configured_environment(self) -> dict[str, str]:
+        """Environment overrides shared by capability checks, server and benchmark."""
+        env = dict(self.extra_env_vars)
+        backend = self.gpu_backend.lower()
+        if backend == "cuda":
+            env["CUDA_VISIBLE_DEVICES"] = self.gpu_visible_devices
+            env["PYTORCH_CUDA_ALLOC_CONF"] = self.pytorch_alloc_conf
+        elif backend in {"rocm", "hip"}:
+            env["HIP_VISIBLE_DEVICES"] = self.gpu_visible_devices
+            env["PYTORCH_HIP_ALLOC_CONF"] = self.pytorch_alloc_conf
+        return env
+
+    def manifest_environment(self) -> dict[str, Any]:
+        """Return reproducible environment metadata without exposing secrets."""
+        output: dict[str, Any] = {}
+        for name, value in sorted(self.configured_environment().items()):
+            if _is_sensitive_env_name(name):
+                output[name] = {
+                    "redacted": True,
+                    "sha256": hashlib.sha256(value.encode("utf-8")).hexdigest(),
+                }
+            else:
+                output[name] = value
+        return output
+
+    def compatibility_dict(self, model: ModelConfig) -> dict[str, Any]:
+        return {
+            "model": model.compatibility_dict(),
+            "framework": self.framework,
+            "gpu_backend": self.gpu_backend,
+            "gpu_visible_devices": self.gpu_visible_devices,
+            "gpu_memory_fraction": self.gpu_memory_fraction,
+            "environment": self.manifest_environment(),
+            "server_host": self.server_host,
+            "client_host": self.client_host,
+            "port": self.port,
+            "max_model_len": self.max_model_len,
+            "benchmark_backend": self.benchmark_backend,
+            "dataset_name": self.dataset_name,
+            "random_range_ratio": self.random_range_ratio,
+            "ignore_eos": self.ignore_eos,
+            "seed": self.seed,
+            "cases": [case.to_dict() for case in self.cases()],
+        }
+
+    def compatibility_hash(self, model: ModelConfig) -> str:
+        payload = json.dumps(
+            self.compatibility_dict(model),
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+
+def normalize_request_rate(value: str) -> str:
+    stripped = value.strip().lower()
+    if stripped in {"inf", "infinity", "+inf", "+infinity"}:
+        return "inf"
+    try:
+        number = float(stripped)
+    except ValueError as exc:
+        raise ConfigError(f"无效 request rate: {value!r}") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigError(f"request rate 必须为正数或 inf: {value!r}")
+    return format(number, "g")
+
+
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RESERVED_ENV_NAMES = frozenset(
+    {
+        "CUDA_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "PYTORCH_HIP_ALLOC_CONF",
+    }
+)
+_SENSITIVE_ENV_MARKERS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTHORIZATION",
+    "PROXY",
+)
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    upper = name.upper()
+    return any(marker in upper for marker in _SENSITIVE_ENV_MARKERS)
+
+
+def _as_bool(value: str, name: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{name} 必须为 true/false，当前为 {value!r}")
+
+
+def _as_int(
+    value: str,
+    name: str,
+    *,
+    minimum: int = 1,
+    allow_empty: bool = False,
+) -> int | None:
+    if allow_empty and not value.strip():
+        return None
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise ConfigError(f"{name} 必须为整数，当前为 {value!r}") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{name} 必须 >= {minimum}，当前为 {parsed}")
+    return parsed
+
+
+def _as_float(value: str, name: str, *, minimum: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise ConfigError(f"{name} 必须为数字，当前为 {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= minimum:
+        raise ConfigError(f"{name} 必须 > {minimum}，当前为 {value!r}")
+    return parsed
+
+
+def _required(values: Mapping[str, str], name: str) -> str:
+    value = values.get(name, "")
+    if not value.strip():
+        raise ConfigError(f"缺少配置项 {name}")
+    return value
+
+
+def _ordered_array(values: Mapping[str, str]) -> list[str]:
+    def key(item: tuple[str, str]) -> tuple[int, str]:
+        index = item[0]
+        return (int(index), "") if index.isdigit() else (sys.maxsize, index)
+
+    return [value for _, value in sorted(values.items(), key=key)]
+
+
+def _parse_dump(data: bytes) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    scalars: dict[str, str] = {}
+    arrays: dict[str, dict[str, str]] = {}
+    for raw_record in data.split(b"\0"):
+        if not raw_record:
+            continue
+        try:
+            kind, name, key, value = raw_record.decode("utf-8").split("\x1f", 3)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ConfigError("config.sh 导出数据格式无效") from exc
+        if kind == "S":
+            scalars[name] = value
+        elif kind == "A":
+            arrays.setdefault(name, {})[key] = value
+        else:
+            raise ConfigError(f"未知配置记录类型: {kind!r}")
+    return scalars, arrays
+
+
+def _load_raw(config_path: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    loader = Path(__file__).with_name("config_dump.sh")
+    bash = _bash_executable()
+    if bash is None:
+        raise ConfigError("未找到可用 bash；config.sh 需要 Bash 4.3 或更高版本")
+    try:
+        completed = subprocess.run(
+            [bash, str(loader), str(config_path)],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+    except FileNotFoundError as exc:
+        raise ConfigError("未找到 bash；config.sh 需要 Bash 4.3 或更高版本") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError("读取 config.sh 超时") from exc
+    if completed.returncode != 0:
+        error = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise ConfigError(f"读取 config.sh 失败: {error}")
+    return _parse_dump(completed.stdout)
+
+
+def _bash_executable() -> str | None:
+    """Prefer a real Git Bash on Windows over the WSL placeholder executable."""
+    configured = os.environ.get("BASH_EXE", "").strip()
+    if configured and Path(configured).is_file():
+        return configured
+    if os.name == "nt":
+        candidates = (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            / "Git"
+            / "bin"
+            / "bash.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            / "Git"
+            / "usr"
+            / "bin"
+            / "bash.exe",
+            Path(r"C:\msys64\usr\bin\bash.exe"),
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    return shutil.which("bash")
+
+
+def _model_value(
+    arrays: Mapping[str, Mapping[str, str]],
+    array_name: str,
+    key: str,
+    default: str = "",
+) -> str:
+    return arrays.get(array_name, {}).get(key, default)
+
+
+def load_config(path: str | Path) -> AppConfig:
+    config_path = Path(path).expanduser().resolve()
+    if not config_path.is_file():
+        raise ConfigError(f"配置文件不存在: {config_path}")
+    scalars, arrays = _load_raw(config_path)
+
+    model_entries = _ordered_array(arrays.get("MODELS", {}))
+    if not model_entries:
+        raise ConfigError("MODELS 不能为空")
+    models: list[ModelConfig] = []
+    for key in model_entries:
+        configured_path = _model_value(arrays, "MODEL_PATHS", key)
+        model_path = configured_path or (key if "/" in key or "\\" in key else "")
+        if not model_path:
+            raise ConfigError(f"模型 {key!r} 缺少 MODEL_PATHS 配置")
+        inferred_name = Path(model_path.rstrip("/\\")).name or key
+        display_name = _model_value(
+            arrays, "MODEL_DISPLAY_NAMES", key, key or inferred_name
+        )
+        tokenizer_path = _model_value(
+            arrays,
+            "TOKENIZER_PATHS",
+            key,
+            scalars.get("TOKENIZER_PATH", "") or model_path,
+        )
+        served_name = _model_value(
+            arrays, "SERVED_MODEL_NAMES", key, inferred_name
+        )
+        try:
+            extra_args = tuple(
+                shlex.split(_model_value(arrays, "MODEL_EXTRA_ARGS", key))
+            )
+        except ValueError as exc:
+            raise ConfigError(f"模型 {key!r} 的 MODEL_EXTRA_ARGS 无法解析: {exc}") from exc
+        models.append(
+            ModelConfig(
+                key=key,
+                display_name=display_name,
+                model_path=model_path,
+                tokenizer_path=tokenizer_path,
+                served_model_name=served_name,
+                tp=int(_as_int(_model_value(arrays, "MODEL_TP", key, "1"), "TP")),
+                pp=int(_as_int(_model_value(arrays, "MODEL_PP", key, "1"), "PP")),
+                dp=int(_as_int(_model_value(arrays, "MODEL_DP", key, "1"), "DP")),
+                ep=int(_as_int(_model_value(arrays, "MODEL_EP", key, "1"), "EP")),
+                reasoning_parser=_model_value(
+                    arrays, "MODEL_REASONING_PARSER", key
+                ),
+                tool_call_parser=_model_value(
+                    arrays, "MODEL_TOOL_CALL_PARSER", key
+                ),
+                extra_args=extra_args,
+            )
+        )
+
+    io_pairs: list[tuple[int, int]] = []
+    for pair in _ordered_array(arrays.get("TEST_IO_PAIRS", {})):
+        parts = pair.split(":", 1)
+        if len(parts) != 2:
+            raise ConfigError(f"TEST_IO_PAIRS 格式应为 input:output: {pair!r}")
+        input_len = _as_int(parts[0], "input")
+        output_len = _as_int(parts[1], "output")
+        io_pairs.append((int(input_len), int(output_len)))
+    if not io_pairs:
+        raise ConfigError("TEST_IO_PAIRS 不能为空")
+
+    request_rates = tuple(
+        normalize_request_rate(value)
+        for value in _ordered_array(arrays.get("REQUEST_RATES", {}))
+    )
+    if not request_rates:
+        raise ConfigError("REQUEST_RATES 不能为空")
+    concurrencies = tuple(
+        int(_as_int(value, "MAX_CONCURRENCIES"))
+        for value in _ordered_array(arrays.get("MAX_CONCURRENCIES", {}))
+    )
+    if not concurrencies:
+        raise ConfigError("MAX_CONCURRENCIES 不能为空")
+
+    artifact_value = scalars.get("ARTIFACT_ROOT", ".") or "."
+    artifact_root = Path(artifact_value).expanduser()
+    if not artifact_root.is_absolute():
+        artifact_root = config_path.parent / artifact_root
+
+    framework = scalars.get("FRAMEWORK", "sglang").strip().lower()
+    if framework != "sglang":
+        raise ConfigError(f"当前仅实现 FRAMEWORK=sglang，收到 {framework!r}")
+    backend = scalars.get("GPU_BACKEND", "cuda").strip().lower()
+    if backend not in {"cuda", "rocm", "hip", "cpu"}:
+        raise ConfigError(f"不支持 GPU_BACKEND={backend!r}")
+    client_host = scalars.get("CLIENT_HOST", "127.0.0.1").strip()
+    if client_host in {"0.0.0.0", "::"}:
+        raise ConfigError("CLIENT_HOST 不能使用通配监听地址 0.0.0.0 或 ::")
+    num_prompts_mode = scalars.get("NUM_PROMPTS_MODE", "fixed").strip().lower()
+    if num_prompts_mode not in {"fixed", "multiplier"}:
+        raise ConfigError("NUM_PROMPTS_MODE 只能是 fixed 或 multiplier")
+
+    server_command_text = scalars.get("SGLANG_SERVER_COMMAND", "sglang serve")
+    benchmark_command_text = scalars.get("SGLANG_BENCHMARK_COMMAND", "")
+    try:
+        server_command = tuple(shlex.split(server_command_text))
+        benchmark_command = tuple(shlex.split(benchmark_command_text))
+    except ValueError as exc:
+        raise ConfigError(f"SGLang 命令解析失败: {exc}") from exc
+    if not server_command:
+        raise ConfigError("SGLANG_SERVER_COMMAND 不能为空")
+    if not benchmark_command:
+        benchmark_command = (sys.executable, "-m", "sglang.benchmark.serving")
+
+    extra_env_vars = tuple(sorted(arrays.get("ENV_VARS", {}).items()))
+    for name, value in extra_env_vars:
+        if not _ENV_NAME.fullmatch(name):
+            raise ConfigError(f"ENV_VARS 包含无效环境变量名: {name!r}")
+        if name in _RESERVED_ENV_NAMES:
+            raise ConfigError(
+                f"ENV_VARS 不能覆盖 {name}；请使用 GPU_BACKEND、"
+                "GPU_VISIBLE_DEVICES 或 PYTORCH_ALLOC_CONF"
+            )
+        if "\x00" in value or "\x1f" in value:
+            raise ConfigError(f"ENV_VARS[{name!r}] 包含不支持的控制字符")
+
+    config = AppConfig(
+        config_path=config_path,
+        artifact_root=artifact_root.resolve(),
+        models=tuple(models),
+        framework=framework,
+        gpu_backend=backend,
+        gpu_visible_devices=scalars.get("GPU_VISIBLE_DEVICES", ""),
+        gpu_memory_fraction=_as_float(
+            scalars.get("GPU_MEMORY_FRACTION", "0.75"),
+            "GPU_MEMORY_FRACTION",
+        ),
+        pytorch_alloc_conf=scalars.get(
+            "PYTORCH_ALLOC_CONF", "expandable_segments:True"
+        ),
+        extra_env_vars=extra_env_vars,
+        server_host=scalars.get("SERVER_HOST", "0.0.0.0").strip(),
+        client_host=client_host,
+        port=int(_as_int(scalars.get("PORT", "30003"), "PORT")),
+        auto_find_port=_as_bool(
+            scalars.get("AUTO_FIND_PORT", "false"), "AUTO_FIND_PORT"
+        ),
+        max_model_len=_as_int(
+            scalars.get("MAX_MODEL_LEN", ""),
+            "MAX_MODEL_LEN",
+            allow_empty=True,
+        ),
+        startup_timeout_s=_as_float(
+            scalars.get("STARTUP_TIMEOUT_S", "1800"), "STARTUP_TIMEOUT_S"
+        ),
+        health_check_interval_s=_as_float(
+            scalars.get("HEALTH_CHECK_INTERVAL_S", "5"),
+            "HEALTH_CHECK_INTERVAL_S",
+        ),
+        health_stable_count=int(
+            _as_int(
+                scalars.get("HEALTH_STABLE_COUNT", "3"),
+                "HEALTH_STABLE_COUNT",
+            )
+        ),
+        request_timeout_s=_as_float(
+            scalars.get("REQUEST_TIMEOUT_S", "3600"), "REQUEST_TIMEOUT_S"
+        ),
+        stop_timeout_s=_as_float(
+            scalars.get("STOP_TIMEOUT_S", "30"), "STOP_TIMEOUT_S"
+        ),
+        warmup_requests=int(
+            _as_int(
+                scalars.get("WARMUP_REQUESTS", "3"),
+                "WARMUP_REQUESTS",
+                minimum=0,
+            )
+        ),
+        enable_speculative=_as_bool(
+            scalars.get("ENABLE_SPECULATIVE", "false"), "ENABLE_SPECULATIVE"
+        ),
+        speculative_algorithm=scalars.get("SPECULATIVE_ALGORITHM", ""),
+        speculative_num_steps=_as_int(
+            scalars.get("SPECULATIVE_NUM_STEPS", ""),
+            "SPECULATIVE_NUM_STEPS",
+            allow_empty=True,
+        ),
+        speculative_eagle_topk=_as_int(
+            scalars.get("SPECULATIVE_EAGLE_TOPK", ""),
+            "SPECULATIVE_EAGLE_TOPK",
+            allow_empty=True,
+        ),
+        speculative_num_draft_tokens=_as_int(
+            scalars.get("SPECULATIVE_NUM_DRAFT_TOKENS", ""),
+            "SPECULATIVE_NUM_DRAFT_TOKENS",
+            allow_empty=True,
+        ),
+        enable_symm_mem=_as_bool(
+            scalars.get("ENABLE_SYMM_MEM", "false"), "ENABLE_SYMM_MEM"
+        ),
+        disable_radix_cache=_as_bool(
+            scalars.get("DISABLE_RADIX_CACHE", "false"),
+            "DISABLE_RADIX_CACHE",
+        ),
+        cuda_graph_max_bs=_as_int(
+            scalars.get("CUDA_GRAPH_MAX_BS", ""),
+            "CUDA_GRAPH_MAX_BS",
+            allow_empty=True,
+        ),
+        dtype=scalars.get("DTYPE", ""),
+        quantization=scalars.get("QUANTIZATION", ""),
+        trust_remote_code=_as_bool(
+            scalars.get("TRUST_REMOTE_CODE", "false"), "TRUST_REMOTE_CODE"
+        ),
+        chat_template=scalars.get("CHAT_TEMPLATE", ""),
+        benchmark_backend=scalars.get("BENCHMARK_BACKEND", "sglang"),
+        dataset_name=scalars.get("DATASET_NAME", "random-ids"),
+        random_range_ratio=_as_float(
+            scalars.get("RANDOM_RANGE_RATIO", "1"), "RANDOM_RANGE_RATIO"
+        ),
+        ignore_eos=_as_bool(scalars.get("IGNORE_EOS", "false"), "IGNORE_EOS"),
+        seed=int(_as_int(scalars.get("SEED", "42"), "SEED", minimum=0)),
+        stream_output=_as_bool(
+            scalars.get("STREAM_OUTPUT", "true"), "STREAM_OUTPUT"
+        ),
+        test_io_pairs=tuple(io_pairs),
+        request_rates=request_rates,
+        max_concurrencies=concurrencies,
+        num_prompts_mode=num_prompts_mode,
+        num_prompts_fixed=int(
+            _as_int(
+                scalars.get("NUM_PROMPTS_FIXED", "100"), "NUM_PROMPTS_FIXED"
+            )
+        ),
+        num_prompts_multiplier=int(
+            _as_int(
+                scalars.get("NUM_PROMPTS_MULTIPLIER", "5"),
+                "NUM_PROMPTS_MULTIPLIER",
+            )
+        ),
+        fail_fast=_as_bool(scalars.get("FAIL_FAST", "false"), "FAIL_FAST"),
+        resume=_as_bool(scalars.get("RESUME", "false"), "RESUME"),
+        sglang_server_command=server_command,
+        sglang_benchmark_command=benchmark_command,
+    )
+    config.cases()
+    model_keys = [model.key for model in config.models]
+    if len(model_keys) != len(set(model_keys)):
+        raise ConfigError("MODELS 中存在重复 key")
+    filesystem_names = [safe_component(model.display_name) for model in config.models]
+    if len(filesystem_names) != len(set(filesystem_names)):
+        raise ConfigError("多个模型显示名会映射到相同文件目录，请调整 MODEL_DISPLAY_NAMES")
+    if config.port > 65535:
+        raise ConfigError("PORT 必须 <= 65535")
+    if not 0 < config.gpu_memory_fraction <= 1:
+        raise ConfigError("GPU_MEMORY_FRACTION 必须在 (0, 1] 范围内")
+    if config.enable_speculative and not config.speculative_algorithm:
+        raise ConfigError("ENABLE_SPECULATIVE=true 时必须配置 SPECULATIVE_ALGORITHM")
+    return config
+
+
+def select_models(config: AppConfig, requested: str | None) -> tuple[ModelConfig, ...]:
+    if not requested:
+        return config.models
+    matches = tuple(
+        model
+        for model in config.models
+        if requested in {model.key, model.display_name, model.served_model_name}
+    )
+    if not matches:
+        available = ", ".join(model.display_name for model in config.models)
+        raise ConfigError(f"未知模型 {requested!r}；可用模型: {available}")
+    if len(matches) > 1:
+        raise ConfigError(f"模型选择 {requested!r} 不唯一")
+    return matches
+
+
+def diff_compatibility(
+    expected: Mapping[str, Any], actual: Mapping[str, Any]
+) -> list[str]:
+    differences: list[str] = []
+
+    def walk(prefix: str, left: Any, right: Any) -> None:
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            for key in sorted(set(left) | set(right)):
+                path = f"{prefix}.{key}" if prefix else str(key)
+                if key not in left:
+                    differences.append(f"{path}: 历史配置缺失，当前={right[key]!r}")
+                elif key not in right:
+                    differences.append(f"{path}: 历史={left[key]!r}，当前配置缺失")
+                else:
+                    walk(path, left[key], right[key])
+        elif left != right:
+            differences.append(f"{prefix}: 历史={left!r}，当前={right!r}")
+
+    walk("", expected, actual)
+    return differences
