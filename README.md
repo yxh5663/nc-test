@@ -1,6 +1,6 @@
 # 大模型推理性能自动化测试系统
 
-本项目把原有的三个手工脚本工程化为一个可运行、可恢复、可扩展的推理性能测试闭环。当前正式 adapter 支持单机 CUDA/ROCm 配置入口下的 SGLang 和 OpenAI-compatible API；服务启动、完全就绪检测、预热、测试矩阵遍历、指标解析、CSV 持久化、失败记录、状态更新及服务回收均由主控程序完成。
+本项目把原有的三个手工脚本工程化为一个可运行、可恢复、可扩展的推理性能测试闭环。当前正式支持 SGLang 和 vLLM 两套推理框架，以及 NVIDIA CUDA、海光 DCU/AMD ROCm(HIP) 两类 GPU 环境。服务启动、完全就绪检测、预热、测试矩阵遍历、指标解析、CSV 持久化、失败记录、状态更新及服务回收均由同一个主控程序完成。
 
 默认入口只有一个，正式任务会通过 `nohup` 转入后台并立即返回 PID 和日志路径：
 
@@ -14,9 +14,10 @@ bash start.sh
 
 ```text
 读取 config.sh
-  -> 校验模型、tokenizer、GPU、端口、目录和当前 SGLang CLI
+  -> 按 FRAMEWORK 选择 SGLang 或 vLLM adapter
+  -> 校验模型、tokenizer、GPU、端口、目录和当前框架 CLI
   -> 为当前模型创建 run_id、manifest、状态文件和配置快照
-  -> 在独立进程会话中启动 SGLang，记录 PID/PGID
+  -> 在独立进程会话中启动所选框架服务，记录 PID/PGID
   -> 轮询健康端点与 /v1/models，连续稳定后执行最小生成
   -> 执行独立预热请求
   -> 逐个运行测试矩阵中的 benchmark
@@ -39,8 +40,11 @@ bash start.sh
 ├── requirements.txt               # 标准库说明
 ├── adapters/
 │   ├── base.py                    # CLI 能力探测和 adapter 公共契约
-│   ├── sglang_server.py           # 服务命令、就绪检测、预热
-│   └── sglang_benchmark.py        # benchmark 能力探测和命令构造
+│   ├── factory.py                 # 按 FRAMEWORK 选择 adapter
+│   ├── sglang_server.py           # SGLang 服务命令、通用就绪检测和预热
+│   ├── sglang_benchmark.py        # SGLang benchmark 命令构造
+│   ├── vllm_server.py             # vLLM serve 命令构造
+│   └── vllm_benchmark.py          # vllm bench serve 命令构造
 ├── benchmark/
 │   ├── metrics.py                 # 规范化指标模型
 │   ├── parser.py                  # JSON/JSONL 与文本解析
@@ -56,7 +60,8 @@ bash start.sh
 │   └── logging.py                 # 日志配置
 ├── tests/
 │   ├── fakes/fake_sglang.py       # 无 GPU 的 OpenAI API/benchmark 假实现
-│   ├── config.mock.sh             # 最小模拟配置
+│   ├── config.mock.sh             # SGLang 最小模拟配置
+│   ├── config.vllm.mock.sh        # vLLM 最小模拟配置
 │   └── test_*.py                  # 单元和完整闭环测试
 ├── legacy/                        # 三个原始脚本副本
 ├── runtime/{launcher,pids,status}/# 主控 PID、服务 PID 与任务状态
@@ -69,9 +74,9 @@ bash start.sh
 
 ## 环境与安装
 
-推荐 Linux、Bash 4.3+、Python 3.10+、可用的 CUDA 驱动，以及与模型兼容的 SGLang/PyTorch。项目自身只使用 Python 标准库，不需要额外安装 `requests`、`numpy`、`psutil` 等包。
+推荐 Linux、Bash 4.3+、Python 3.10+，以及与目标 GPU、模型匹配的 PyTorch 和推理框架。CUDA 容器需要 NVIDIA 驱动；海光 DCU 容器需要对应 DTK/ROCm、HIP/RCCL 和海光版 PyTorch。项目主控自身只使用 Python 标准库，不需要额外安装 `requests`、`numpy`、`psutil` 等包。
 
-在已有推理环境中确认：
+SGLang 容器中确认：
 
 ```bash
 python3 -c 'import sglang, torch; print(sglang.__version__, torch.__version__)'
@@ -79,7 +84,46 @@ sglang serve --help
 python3 -m sglang.benchmark.serving --help
 ```
 
-SGLang 本身应按目标 GPU、CUDA/PyTorch 和模型要求单独安装。系统不会静默假设某一固定 SGLang 版本：validate 和真实运行会读取两个 CLI 的 `--help`，在候选参数名中选择当前版本支持的名称。关键参数（尤其 request rate）无法表达时任务直接配置失败。
+vLLM 容器中确认：
+
+```bash
+python3 -c 'import vllm, torch; print(vllm.__version__, torch.__version__)'
+vllm serve --help
+vllm bench serve --help
+```
+
+框架应按目标 GPU、PyTorch 和模型要求单独安装。系统不会假设某个固定版本：validate 和真实运行会读取所选框架两条 CLI 的 `--help`，在候选参数名中选择当前版本支持的名称。关键参数无法表达时任务直接配置失败。
+
+## 选择 SGLang 或 vLLM
+
+只修改 `config.sh` 中的 `FRAMEWORK`：
+
+```bash
+# SGLang
+FRAMEWORK="sglang"
+
+# 或 vLLM
+FRAMEWORK="vllm"
+```
+
+命令入口分别为：
+
+```bash
+SGLANG_SERVER_COMMAND="sglang serve"
+SGLANG_BENCHMARK_COMMAND=""  # 留空使用 python -m sglang.benchmark.serving
+VLLM_SERVER_COMMAND="vllm serve"
+VLLM_BENCHMARK_COMMAND="vllm bench serve"
+```
+
+`BENCHMARK_BACKEND=""` 时会跟随框架自动选择 `sglang` 或 `vllm`。SGLang 使用本地模型路径执行 tokenizer/chat-template 检查，并用 `--served-model-name` 单独传递 API 模型名，避免把短模型名误当成 Hugging Face 仓库。vLLM 同样分离本地 `--model` 与 API served name。
+
+切换后先查看实际生成的服务和测试命令：
+
+```bash
+bash start.sh --dry-run
+```
+
+选择 vLLM 时，服务命令以 `vllm serve <本地模型路径>` 开头，测试命令以 `vllm bench serve` 开头；IO、request rate、并发和请求数仍来自同一套测试矩阵。[vLLM serve 参数参考](https://docs.vllm.ai/en/stable/cli/serve/)，[vLLM bench serve 参数参考](https://docs.vllm.ai/en/latest/cli/bench/serve/)。
 
 ## 配置模型
 
@@ -163,13 +207,17 @@ declare -A MODEL_TOOL_CALL_PARSER=(
     ["${QWEN35_FP8_KEY}"]="qwen3_coder"
     ["${MODEL_B_KEY}"]=""
 )
-declare -A MODEL_EXTRA_ARGS=(
+declare -A MODEL_SGLANG_EXTRA_ARGS=(
     ["${QWEN35_FP8_KEY}"]="--mamba-scheduler-strategy extra_buffer"
+    ["${MODEL_B_KEY}"]=""
+)
+declare -A MODEL_VLLM_EXTRA_ARGS=(
+    ["${QWEN35_FP8_KEY}"]=""
     ["${MODEL_B_KEY}"]=""
 )
 ```
 
-示例中的 Model-B 并行度、parser 和额外参数只是写法演示，必须根据实际模型和当前 SGLang 版本调整。
+示例中的 Model-B 并行度、parser 和额外参数只是写法演示，必须根据实际模型和当前框架版本调整。
 
 四类名称互不混用：
 
@@ -193,19 +241,22 @@ declare -A MODEL_DP=(["Qwen3.5-27B-FP8"]="1")
 declare -A MODEL_EP=(["Qwen3.5-27B-FP8"]="8")
 ```
 
-结果统一记录为 `DP1_PP1_TP8_EP8`。程序检查每个维度均为正整数，并用最大并行维度作为最低可见设备数下界。SGLang 的 DP/PP 进程拓扑会随版本和模式变化，程序不会武断地把所有维度简单相乘；当 DP 或 PP 非 1 时会给出明确拓扑警告，最终以当前 SGLang worker 初始化为准。EP 大于 1 时还会提醒确认 MoE/专家并行兼容性。
+结果统一记录为 `DP1_PP1_TP8_EP8`。程序检查每个维度均为正整数。SGLang 仍按最大并行维度检查最低可见设备数，并在 DP/PP 非 1 时提示以当前 worker 拓扑为准。vLLM 单机模式按 `TP × PP × DP` 检查最低可见 GPU 数；vLLM 的 expert parallel 没有独立 size 参数，`MODEL_EP>1` 时程序加入 `--enable-expert-parallel`，并要求 `MODEL_EP=MODEL_TP×MODEL_DP`。
 
 解析器和工具调用参数必须按模型配置，不能全局硬编码：
 
 ```bash
 declare -A MODEL_REASONING_PARSER=(["Qwen3.5-27B-FP8"]="qwen3")
 declare -A MODEL_TOOL_CALL_PARSER=(["Qwen3.5-27B-FP8"]="qwen3_coder")
-declare -A MODEL_EXTRA_ARGS=(
+declare -A MODEL_SGLANG_EXTRA_ARGS=(
     ["Qwen3.5-27B-FP8"]="--mamba-scheduler-strategy extra_buffer ..."
+)
+declare -A MODEL_VLLM_EXTRA_ARGS=(
+    ["Qwen3.5-27B-FP8"]="--enforce-eager"
 )
 ```
 
-`MODEL_EXTRA_ARGS` 使用 shell 风格引号解析，并对其中每个 `--option` 做当前服务 CLI 能力校验。全局的 speculative、symmetric memory、radix cache、CUDA Graph、dtype、quantization、remote code 和 chat template 配置仅在有效时加入；空值绝不生成空参数。若 extra args 已包含同一开关，全局构造器不会重复加入。
+两个 extra args 数组使用 shell 风格引号解析，并只把所选框架对应的参数传给服务 CLI；每个 `--option` 都会经过当前 CLI 能力校验。`ENABLE_SYMM_MEM`、`DISABLE_RADIX_CACHE`、`CUDA_GRAPH_MAX_BS` 和当前 speculative 配置组属于 SGLang。vLLM 的版本差异参数写入 `MODEL_VLLM_EXTRA_ARGS`；例如推测解码使用当前版本的 `--speculative-config`。`DTYPE`、`QUANTIZATION`、`TRUST_REMOTE_CODE` 和 `CHAT_TEMPLATE` 两套框架均会按 CLI 能力传入。
 
 ## GPU、显存和端口
 
@@ -218,7 +269,23 @@ GPU_MEMORY_FRACTION="0.75"
 PYTORCH_ALLOC_CONF="expandable_segments:True"
 ```
 
-CUDA 模式自动设置 `CUDA_VISIBLE_DEVICES` 与 `PYTORCH_CUDA_ALLOC_CONF`；`GPU_BACKEND=rocm` 或 `hip` 时改设 `HIP_VISIBLE_DEVICES` 与 `PYTORCH_HIP_ALLOC_CONF`。`cpu` 仅用于模拟测试。
+海光 DCU/ROCm 示例：
+
+```bash
+GPU_BACKEND="rocm"
+GPU_VISIBLE_DEVICES="0,1,2,3"
+GPU_MEMORY_FRACTION="0.75"
+PYTORCH_ALLOC_CONF="expandable_segments:True"
+```
+
+项目不自动替你选择 GPU 平台，必须显式设置 `GPU_BACKEND="cuda"` 或 `GPU_BACKEND="rocm"`。同一个 `GPU_VISIBLE_DEVICES` 会按平台转换：
+
+- CUDA：设置 `CUDA_VISIBLE_DEVICES`。
+- 海光/ROCm：同步设置 `HIP_VISIBLE_DEVICES`、`ROCR_VISIBLE_DEVICES` 和 `GPU_DEVICE_ORDINAL`。
+- 两种平台都设置当前 PyTorch 推荐的 `PYTORCH_ALLOC_CONF`；同时保留对应平台旧版发行包使用的 allocator alias。
+- `cpu` 仅供无 GPU 模拟测试使用。
+
+启动子进程前会清除父进程遗留的另一平台可见设备变量，避免在容器里从 CUDA 切换 ROCm 后出现冲突。ROCm 运行环境检查接受海光 `hy-smi`、`rocm-smi` 或 `amd-smi`。Linux ROCm 官方推荐 `ROCR_VISIBLE_DEVICES`，而 vLLM ROCm 会保证 HIP 与其内部 CUDA 兼容接口一致；这些变量均由项目统一管理。[ROCm GPU 隔离变量说明](https://rocm.docs.amd.com/projects/HIP/en/latest/reference/env_variables.html)，[vLLM ROCm 环境同步说明](https://docs.vllm.ai/en/latest/api/vllm/platforms/rocm/)。
 
 其他运行环境变量也统一写在 `config.sh` 的 `ENV_VARS`：
 
@@ -231,7 +298,7 @@ declare -A ENV_VARS=(
 )
 ```
 
-这些变量会同时传给服务 CLI 的 `--help` 能力探测、SGLang 服务和 benchmark，避免三个阶段环境不一致。`CUDA_VISIBLE_DEVICES`、`HIP_VISIBLE_DEVICES` 和 PyTorch allocator 变量属于保留项，必须使用上面的专用配置，不能在 `ENV_VARS` 重复覆盖。名称包含 token、secret、password、key、credential、authorization 或 proxy 的变量在 dry-run 和 manifest 中只保存脱敏标记与 SHA-256，不输出真实值；实际子进程仍收到原值。不要把包含密钥的 `config.sh` 提交到公共仓库。
+这些变量会同时传给服务 CLI 的 `--help` 能力探测、所选框架服务和 benchmark，避免三个阶段环境不一致。CUDA/HIP/ROCR/GPU ordinal 和 PyTorch allocator 变量属于保留项，必须使用上面的专用配置，不能在 `ENV_VARS` 重复覆盖。名称包含 token、secret、password、key、credential、authorization 或 proxy 的变量在 dry-run 和 manifest 中只保存脱敏标记与 SHA-256，不输出真实值；实际子进程仍收到原值。不要把包含密钥的 `config.sh` 提交到公共仓库。
 
 服务监听和客户端访问必须分开：
 
@@ -281,7 +348,9 @@ NUM_PROMPTS_MULTIPLIER="5"
 
 第二种模式使用 `num_prompts = max_concurrency * NUM_PROMPTS_MULTIPLIER`。每个 `(input, output, request_rate, max_concurrency, num_prompts)` 组合唯一，重复矩阵会在启动前失败。默认配置为 6 组 IO × 1 个 request rate × 8 个并发，共 48 组，复现原 `run_client.sh` 行为。
 
-`IGNORE_EOS=false` 表示允许模型因 EOS 提前结束，对应当前 SGLang 的 `--disable-ignore-eos`；这样避免了原配置的双重否定歧义。
+`IGNORE_EOS=false` 表示允许模型因 EOS 提前结束。SGLang adapter 会传 `--disable-ignore-eos`；vLLM adapter 在此情况下不传 `--ignore-eos`。两套框架最终语义一致。
+
+`DATASET_NAME="random-ids"` 在 vLLM 中自动映射为 `random`。当前配置的 `RANDOM_RANGE_RATIO=1` 在 SGLang 表示固定目标长度，vLLM adapter 会转换成当前 vLLM 相同语义的 `0`，所以 IO 矩阵保持一致。vLLM benchmark 使用官方 `vllm bench serve`，并显式请求 P95/P99 的 TTFT、TPOT 和 ITL。[vLLM bench serve 参数参考](https://docs.vllm.ai/en/latest/cli/bench/serve/)。
 
 ## 命令用法
 
@@ -334,7 +403,7 @@ bash start.sh --dry-run
 
 `--dry-run`、`--validate-only` 和 `--help` 始终以前台方式运行，便于直接查看输出。
 
-只执行模型/tokenizer、GPU、端口、Python、SGLang、benchmark CLI、参数兼容性和输出权限检查：
+只执行模型/tokenizer、GPU、端口、Python、所选框架、benchmark CLI、参数兼容性和输出权限检查：
 
 ```bash
 bash start.sh --validate-only
@@ -461,7 +530,7 @@ Ctrl+C、SIGINT、SIGTERM、Python 异常、benchmark 超时、服务提前退�
 5. 仍不退出时只向该 PGID 发送 SIGKILL。
 6. 清零状态中的运行 PID，并写入最终 manifest。
 
-Windows 模拟测试使用记录的 PID；Linux 生产环境使用 PGID。无论哪种方式都不会做全局 SGLang/Python 进程匹配。
+Windows 模拟测试使用记录的 PID；Linux 生产环境使用 PGID。无论哪种方式都不会做全局框架/Python 进程匹配。
 
 ## 恢复中断任务
 
@@ -494,9 +563,12 @@ python3 orchestrator.py --resume <run_id>
 ```bash
 sglang serve --help
 python3 -m sglang.benchmark.serving --help
+# 或
+vllm serve --help
+vllm bench serve --help
 ```
 
-项目会自动处理一组已知等价名称，例如 TP、显存比例、最大模型长度和 request rate；无法对应的 `MODEL_EXTRA_ARGS` 会明确失败。升级 SGLang 后先执行 `--validate-only` 和 `--dry-run`，检查 manifest 中的框架版本和最终命令。
+项目会自动处理一组已知等价名称，例如 TP、显存比例、最大模型长度和 request rate；无法对应的 `MODEL_SGLANG_EXTRA_ARGS` 或 `MODEL_VLLM_EXTRA_ARGS` 会明确失败。升级框架后先执行 `--validate-only` 和 `--dry-run`，检查 manifest 中的框架版本和最终命令。
 
 ### 模型接口健康但生成失败
 
@@ -528,7 +600,7 @@ bash start.sh --dry-run
 bash start.sh --validate-only
 ```
 
-只有目标机具备模型、GPU 和 SGLang 时，才执行最小真实测试。可先临时把矩阵改成：
+只有目标机具备模型、GPU 和所选框架时，才执行最小真实测试。可先临时把矩阵改成：
 
 ```bash
 TEST_IO_PAIRS=("128:32")
@@ -538,10 +610,10 @@ NUM_PROMPTS_MODE="fixed"
 NUM_PROMPTS_FIXED="2"
 ```
 
-## 扩展 vLLM、其他框架与 Web API
+## 框架实现边界与继续扩展
 
-新增 vLLM 时保持主控不变：实现 `adapters/vllm_server.py` 和 `adapters/vllm_benchmark.py`，分别负责 CLI 能力探测、服务命令、健康/生成协议及 benchmark 命令，然后按 `FRAMEWORK` 注册 adapter。规范化输出仍使用 `BenchmarkMetrics`，CSV、状态、失败、进程和恢复模块无需复制。
+SGLang 和 vLLM 已通过 `adapters/factory.py` 接入同一主控。server adapter 负责 CLI 参数，二者共用 OpenAI-compatible 的健康检查、最小生成和预热；benchmark adapter 分别生成 `sglang.benchmark.serving` 与 `vllm bench serve` 命令。规范化输出统一使用 `BenchmarkMetrics`，CSV、状态、失败、进程和恢复逻辑无需复制。
 
-TensorRT-LLM、LMDeploy、ROCm/HIP 或多机模式也应遵循同一边界：框架 adapter 处理框架差异，环境模块处理硬件，主控只消费统一接口。多机实现还需引入每节点进程身份、协调状态和安全回收，不应复用单机 PGID 假设。
+继续接入 TensorRT-LLM、LMDeploy 或多机模式时应遵循同一边界：框架 adapter 处理框架差异，环境模块处理硬件，主控只消费统一接口。多机实现还需引入每节点进程身份、协调状态和安全回收，不应复用单机 PGID 假设。
 
 接入 Web API 时，可在独立 API 层调用 `Orchestrator` 或把每个 run 放入任务队列；前端轮询原子的 `runtime/status/<run_id>.json`，展示 `current_case`、完成/失败数和 PID。停止接口只设置任务的取消事件或向其已记录进程发信号，不能接受任意 PID。结果页读取 manifest、CSV 和 failures JSONL。若并发创建任务，需要再加入端口/GPU 资源锁和 run_id 分配锁。

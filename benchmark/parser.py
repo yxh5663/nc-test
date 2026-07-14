@@ -1,4 +1,4 @@
-"""Parse SGLang structured results first, then stable label-based text output."""
+"""Parse framework benchmark JSON first, then stable label-based text output."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "peak_concurrent_requests": (
         "peak_concurrent_requests",
         "peak_concurrency",
+        "max_concurrent_requests",
         "max_concurrent_requests_observed",
     ),
     "duration_s": (
@@ -51,6 +52,7 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "peak_output_token_throughput": (
         "peak_output_token_throughput",
         "peak_output_throughput",
+        "max_output_tokens_per_s",
     ),
     "mean_ttft_ms": ("mean_ttft", "mean_ttft_ms"),
     "p95_ttft_ms": ("p95_ttft", "p95_ttft_ms"),

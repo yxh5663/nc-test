@@ -11,7 +11,8 @@ declare -A MODEL_DP=(["fake"]="1")
 declare -A MODEL_EP=(["fake"]="1")
 declare -A MODEL_REASONING_PARSER=(["fake"]="")
 declare -A MODEL_TOOL_CALL_PARSER=(["fake"]="")
-declare -A MODEL_EXTRA_ARGS=(["fake"]="")
+declare -A MODEL_SGLANG_EXTRA_ARGS=(["fake"]="")
+declare -A MODEL_VLLM_EXTRA_ARGS=(["fake"]="")
 
 FRAMEWORK="sglang"
 GPU_BACKEND="cpu"
@@ -45,7 +46,7 @@ DTYPE=""
 QUANTIZATION=""
 TRUST_REMOTE_CODE="false"
 CHAT_TEMPLATE=""
-BENCHMARK_BACKEND="sglang"
+BENCHMARK_BACKEND=""
 DATASET_NAME="random-ids"
 RANDOM_RANGE_RATIO="1"
 IGNORE_EOS="false"
@@ -64,4 +65,6 @@ AUTO_FIND_PORT="true"
 PYTHON_EXE="${NC_TEST_PYTHON:-python}"
 SGLANG_SERVER_COMMAND="\"${PYTHON_EXE}\" fakes/fake_sglang.py serve"
 SGLANG_BENCHMARK_COMMAND="\"${PYTHON_EXE}\" fakes/fake_sglang.py bench"
+VLLM_SERVER_COMMAND="vllm serve"
+VLLM_BENCHMARK_COMMAND="vllm bench serve"
 ARTIFACT_ROOT="${NC_TEST_ARTIFACT_ROOT:-.artifacts}"

@@ -73,7 +73,11 @@ def validate_static(config: AppConfig, model: ModelConfig) -> list[ValidationIss
             issues.append(
                 ValidationIssue("error", "gpu_visible", "GPU_VISIBLE_DEVICES 中存在重复设备")
             )
-        minimum_visible = max(model.tp, model.pp, model.dp, model.ep)
+        minimum_visible = (
+            model.tp * model.pp * model.dp
+            if config.framework == "vllm"
+            else max(model.tp, model.pp, model.dp, model.ep)
+        )
         if visible < minimum_visible:
             issues.append(
                 ValidationIssue(
@@ -82,7 +86,7 @@ def validate_static(config: AppConfig, model: ModelConfig) -> list[ValidationIss
                     f"可见 GPU 数 {visible} 小于并行维度下界 {minimum_visible}",
                 )
             )
-        if model.dp != 1 or model.pp != 1:
+        if config.framework == "sglang" and (model.dp != 1 or model.pp != 1):
             issues.append(
                 ValidationIssue(
                     "warning",
@@ -91,7 +95,7 @@ def validate_static(config: AppConfig, model: ModelConfig) -> list[ValidationIss
                     "启动时仍以当前 CLI/worker 的实际拓扑校验为准",
                 )
             )
-        if model.ep > 1 and not any(
+        if config.framework == "sglang" and model.ep > 1 and not any(
             arg in {"--ep-size", "--expert-parallel-size", "--enable-ep-moe"}
             for arg in model.extra_args
         ):
@@ -102,6 +106,26 @@ def validate_static(config: AppConfig, model: ModelConfig) -> list[ValidationIss
                     "EP > 1；适配器会传递 EP size，请确认模型为 MoE 且当前 SGLang 版本支持该模式",
                 )
             )
+        if config.framework == "vllm" and model.ep > 1:
+            expected_ep = model.tp * model.dp
+            if model.ep != expected_ep:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        "expert_parallel",
+                        f"vLLM 的 EP 不单独接收 size；启用后按 TP*DP={expected_ep} "
+                        f"切分专家，因此 MODEL_EP 应配置为 {expected_ep} 或 1，"
+                        f"当前为 {model.ep}",
+                    )
+                )
+            else:
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        "expert_parallel",
+                        "vLLM expert parallel 已启用，请确认当前模型为 MoE",
+                    )
+                )
     return issues
 
 
@@ -122,23 +146,23 @@ def validate_runtime(
                 "error", "tokenizer_path", f"tokenizer 路径不存在: {model.tokenizer_path}"
             )
         )
-    if not _command_exists(config.sglang_server_command):
+    if not _command_exists(config.server_command):
         issues.append(
             ValidationIssue(
                 "error",
                 "server_command",
-                f"找不到服务命令: {config.sglang_server_command[0]}",
+                f"找不到服务命令: {config.server_command[0]}",
             )
         )
-    if not _command_exists(config.sglang_benchmark_command):
+    if not _command_exists(config.benchmark_command):
         issues.append(
             ValidationIssue(
                 "error",
                 "benchmark_command",
-                f"找不到 benchmark 命令: {config.sglang_benchmark_command[0]}",
+                f"找不到 benchmark 命令: {config.benchmark_command[0]}",
             )
         )
-    benchmark_command = config.sglang_benchmark_command
+    benchmark_command = config.benchmark_command
     benchmark_module = (
         benchmark_command[2]
         if (
@@ -150,8 +174,7 @@ def validate_runtime(
         )
         else None
     )
-    invokes_sglang_module = benchmark_module is not None
-    if invokes_sglang_module:
+    if benchmark_module is not None:
         try:
             benchmark_spec = importlib.util.find_spec(benchmark_module)
         except ModuleNotFoundError:
@@ -201,12 +224,23 @@ def validate_runtime(
                             f"但 nvidia-smi 只检测到 {len(detected_ids)} 个 GPU",
                         )
                     )
-    if config.gpu_backend in {"rocm", "hip"} and not (
-        shutil.which("rocm-smi") or shutil.which("amd-smi")
-    ):
-        issues.append(
-            ValidationIssue("error", "rocm", "未找到 rocm-smi 或 amd-smi")
+    if config.gpu_backend == "rocm":
+        smi_command = next(
+            (
+                name
+                for name in ("hy-smi", "rocm-smi", "amd-smi")
+                if shutil.which(name)
+            ),
+            None,
         )
+        if smi_command is None:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "rocm",
+                    "未找到海光/ROCm 管理工具 hy-smi、rocm-smi 或 amd-smi",
+                )
+            )
     if check_port and not is_port_available(config.server_host, config.port):
         severity = "warning" if config.auto_find_port else "error"
         issues.append(
@@ -297,10 +331,23 @@ def collect_environment(config: AppConfig) -> dict[str, Any]:
             if len(parts) > 1:
                 driver = parts[1]
         accelerator_version = _run_text(["nvcc", "--version"])
-    elif config.gpu_backend in {"rocm", "hip"}:
-        output = _run_text(["rocm-smi", "--showproductname"])
+    elif config.gpu_backend == "rocm":
+        smi_command = next(
+            (
+                name
+                for name in ("hy-smi", "rocm-smi", "amd-smi")
+                if shutil.which(name)
+            ),
+            "rocm-smi",
+        )
+        smi_args = [smi_command]
+        if smi_command == "rocm-smi":
+            smi_args.append("--showproductname")
+        output = _run_text(smi_args)
         gpu_models = [line.strip() for line in output.splitlines() if line.strip()]
-        accelerator_version = _run_text(["hipcc", "--version"])
+        accelerator_version = _run_text(["hipcc", "--version"]) or _run_text(
+            ["hipconfig", "--version"]
+        )
 
     torch_version = package_version("torch")
     return {

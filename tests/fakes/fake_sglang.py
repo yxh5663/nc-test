@@ -99,9 +99,53 @@ def serve(argv: Sequence[str]) -> int:
     return 0
 
 
+def vllm_server_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="fake_vllm serve")
+    parser.add_argument("model")
+    parser.add_argument("--tokenizer", required=True)
+    parser.add_argument("--served-model-name", required=True)
+    parser.add_argument("--tensor-parallel-size", type=int, required=True)
+    parser.add_argument("--pipeline-parallel-size", type=int, default=1)
+    parser.add_argument("--data-parallel-size", type=int, default=1)
+    parser.add_argument("--enable-expert-parallel", action="store_true")
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--gpu-memory-utilization", type=float, required=True)
+    parser.add_argument("--max-model-len", type=int)
+    parser.add_argument("--reasoning-parser")
+    parser.add_argument("--enable-auto-tool-choice", action="store_true")
+    parser.add_argument("--tool-call-parser")
+    parser.add_argument("--dtype")
+    parser.add_argument("--quantization")
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--chat-template")
+    return parser
+
+
+def serve_vllm(argv: Sequence[str]) -> int:
+    args = vllm_server_parser().parse_args(argv)
+    Handler.model_name = args.served_model_name
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+
+    def stop(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print(f"fake vLLM server ready on {args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.05)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def benchmark_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fake_sglang bench")
     parser.add_argument("--backend", required=True)
+    parser.add_argument("--endpoint")
     parser.add_argument("--model", required=True)
     parser.add_argument("--served-model-name")
     parser.add_argument("--tokenizer", required=True)
@@ -117,13 +161,16 @@ def benchmark_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--disable-ignore-eos", action="store_true")
     parser.add_argument("--ignore-eos", action="store_true")
+    parser.add_argument("--percentile-metrics")
+    parser.add_argument("--metric-percentiles")
+    parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--save-result", action="store_true")
     parser.add_argument("--result-dir")
     parser.add_argument("--result-filename")
     return parser
 
 
-def benchmark(argv: Sequence[str]) -> int:
+def benchmark(argv: Sequence[str], *, vllm_schema: bool = False) -> int:
     args = benchmark_parser().parse_args(argv)
     metrics = {
         "peak_concurrent_requests": float(args.max_concurrency),
@@ -147,7 +194,21 @@ def benchmark(argv: Sequence[str]) -> int:
         if args.result_dir:
             output = Path(args.result_dir) / output
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(metrics), encoding="utf-8")
+        structured_metrics = dict(metrics)
+        if vllm_schema:
+            structured_metrics["duration"] = structured_metrics.pop(
+                "benchmark_duration"
+            )
+            structured_metrics["max_concurrent_requests"] = (
+                structured_metrics.pop("peak_concurrent_requests")
+            )
+            structured_metrics["max_output_tokens_per_s"] = (
+                structured_metrics.pop("peak_output_token_throughput")
+            )
+            structured_metrics["output_throughput"] = structured_metrics.pop(
+                "output_token_throughput"
+            )
+        output.write_text(json.dumps(structured_metrics), encoding="utf-8")
     labels = (
         ("Peak concurrent requests", metrics["peak_concurrent_requests"]),
         ("Benchmark duration (s)", metrics["benchmark_duration"]),
@@ -178,8 +239,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode, rest = arguments[0], arguments[1:]
     if mode == "serve":
         return serve(rest)
+    if mode == "vllm-serve":
+        return serve_vllm(rest)
     if mode == "bench":
         return benchmark(rest)
+    if mode == "vllm-bench":
+        return benchmark(rest, vllm_schema=True)
     print(f"unknown mode: {mode}", file=sys.stderr)
     return 2
 

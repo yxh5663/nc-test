@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end lifecycle orchestrator for SGLang performance runs."""
+"""End-to-end lifecycle orchestrator for LLM serving performance runs."""
 
 from __future__ import annotations
 
@@ -18,8 +18,12 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from adapters.base import CapabilityError, command_text
-from adapters.sglang_benchmark import SGLangBenchmarkAdapter
-from adapters.sglang_server import SGLangServerAdapter, ServerStartupError
+from adapters.factory import (
+    BenchmarkAdapterType,
+    ServerAdapterType,
+    create_adapters,
+)
+from adapters.sglang_server import ServerStartupError
 from benchmark.parser import ParseResult, parse_benchmark_result
 from benchmark.result_writer import ResultWriter
 from benchmark.runner import BenchmarkExecution, BenchmarkRunner
@@ -171,20 +175,19 @@ class Orchestrator:
 
     def _validate_adapters(
         self, model: ModelConfig, port: int
-    ) -> tuple[SGLangServerAdapter, SGLangBenchmarkAdapter, list[str]]:
+    ) -> tuple[ServerAdapterType, BenchmarkAdapterType, list[str]]:
         errors: list[str] = []
-        server = SGLangServerAdapter(self.config, model, port)
-        benchmark = SGLangBenchmarkAdapter(self.config, model, port)
+        server, benchmark = create_adapters(self.config, model, port)
         server_caps = server.probe_capabilities()
         if not server_caps.available:
             errors.append(
-                "无法读取 SGLang 服务 CLI --help: "
+                f"无法读取 {self.config.framework} 服务 CLI --help: "
                 + (server_caps.error or "未知错误")
             )
         benchmark_caps = benchmark.probe_capabilities()
         if not benchmark_caps.available:
             errors.append(
-                "无法读取 SGLang benchmark CLI --help: "
+                f"无法读取 {self.config.framework} benchmark CLI --help: "
                 + (benchmark_caps.error or "未知错误")
             )
         try:
@@ -241,8 +244,9 @@ class Orchestrator:
                 make_run_id(model.display_name, timestamp),
                 timestamp,
             )
-            server = SGLangServerAdapter(self.config, model, self.config.port)
-            benchmark = SGLangBenchmarkAdapter(self.config, model, self.config.port)
+            server, benchmark = create_adapters(
+                self.config, model, self.config.port
+            )
             print("\n" + "=" * 72)
             print(f"模型: {model.display_name} (key={model.key})")
             print(f"模型路径: {model.model_path} [exists={Path(model.model_path).exists()}]")
@@ -400,7 +404,7 @@ class Orchestrator:
         model: ModelConfig,
         case: BenchmarkCase,
         paths: ArtifactPaths,
-        adapter: SGLangBenchmarkAdapter,
+        adapter: BenchmarkAdapterType,
         runner: BenchmarkRunner,
         process_manager: ProcessManager,
         writer: ResultWriter,
@@ -490,7 +494,8 @@ class Orchestrator:
         status.increment_completed()
         if parsed.missing_optional:
             LOGGER.warning(
-                "组合成功但当前 SGLang 未提供可选指标: %s",
+                "组合成功但当前 %s 未提供可选指标: %s",
+                self.config.framework,
                 ", ".join(parsed.missing_optional),
             )
             writer.append_failure(
@@ -625,7 +630,10 @@ class Orchestrator:
         try:
             if self.cancel_event.is_set():
                 raise RunCancelled("任务在服务启动前被取消")
-            status.update(stage="starting", message="正在启动 SGLang 服务")
+            status.update(
+                stage="starting",
+                message=f"正在启动 {self.config.framework} 服务",
+            )
             process = process_manager.start(
                 server_adapter.build_command(),
                 log_path=server_log,
