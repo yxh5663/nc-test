@@ -6,11 +6,14 @@ import socket
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from adapters.base import CliCapabilities
 from adapters.sglang_benchmark import SGLangBenchmarkAdapter
+from adapters.vllm_benchmark import VLLMBenchmarkAdapter
+from adapters.vllm_server import VLLMServerAdapter
 from benchmark.result_writer import CSV_FIELDS
 from orchestrator import Orchestrator
 from utils.config import load_config
@@ -65,6 +68,57 @@ class ConfigAndIntegrationTests(unittest.TestCase):
         legacy_model_index = legacy.command.index("--model")
         self.assertEqual(legacy.command[legacy_model_index + 1], model.model_path)
 
+    def test_rocm_environment_is_synchronized_and_cuda_state_is_removed(self) -> None:
+        config = load_config(ROOT / "config.sh")
+        rocm = replace(
+            config,
+            gpu_backend="rocm",
+            gpu_visible_devices="2,3",
+            pytorch_alloc_conf="expandable_segments:True",
+        )
+        inherited = {
+            "CUDA_VISIBLE_DEVICES": "7",
+            "PYTORCH_CUDA_ALLOC_CONF": "old",
+        }
+        with patch.dict(os.environ, inherited, clear=False):
+            environment = rocm.runtime_environment()
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", environment)
+        self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", environment)
+        self.assertEqual(environment["HIP_VISIBLE_DEVICES"], "2,3")
+        self.assertEqual(environment["ROCR_VISIBLE_DEVICES"], "2,3")
+        self.assertEqual(environment["GPU_DEVICE_ORDINAL"], "2,3")
+        self.assertEqual(
+            environment["PYTORCH_ALLOC_CONF"], "expandable_segments:True"
+        )
+        self.assertEqual(
+            environment["PYTORCH_HIP_ALLOC_CONF"], "expandable_segments:True"
+        )
+
+    def test_vllm_commands_keep_the_same_benchmark_matrix(self) -> None:
+        config = load_config(ROOT / "tests" / "config.vllm.mock.sh")
+        model = config.models[0]
+        server = VLLMServerAdapter(config, model, config.port).build_command()
+        benchmark = VLLMBenchmarkAdapter(config, model, config.port).build_command(
+            config.cases()[0], ROOT / "results", "test-vllm"
+        ).command
+
+        self.assertEqual(config.framework, "vllm")
+        self.assertEqual(config.benchmark_backend, "vllm")
+        self.assertIn(model.model_path, server)
+        self.assertEqual(
+            server[server.index("--tensor-parallel-size") + 1], str(model.tp)
+        )
+        self.assertEqual(benchmark[benchmark.index("--dataset-name") + 1], "random")
+        self.assertEqual(
+            benchmark[benchmark.index("--random-range-ratio") + 1], "0.0"
+        )
+        self.assertEqual(
+            benchmark[benchmark.index("--random-input-len") + 1], "128"
+        )
+        self.assertEqual(
+            benchmark[benchmark.index("--random-output-len") + 1], "32"
+        )
+
     def test_mock_full_lifecycle_and_resume_skip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             environment = {
@@ -113,6 +167,26 @@ class ConfigAndIntegrationTests(unittest.TestCase):
             with socket.socket() as sock:
                 sock.settimeout(1)
                 self.assertNotEqual(sock.connect_ex(("127.0.0.1", manifest_payload["actual_port"])), 0)
+
+    def test_vllm_mock_full_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {
+                "NC_TEST_ARTIFACT_ROOT": directory,
+                "NC_TEST_PYTHON": sys.executable,
+            }
+            with patch.dict(os.environ, environment, clear=False):
+                config = load_config(ROOT / "tests" / "config.vllm.mock.sh")
+                orchestrator = Orchestrator(config)
+                result = orchestrator.run_model(config.models[0])
+
+            self.assertEqual(result.final_status, "completed", result.error)
+            self.assertEqual(result.completed_cases, 1)
+            manifest_path = (
+                Path(directory) / "manifests" / f"{result.run_id}.json"
+            )
+            manifest = read_json(manifest_path)
+            self.assertEqual(manifest["framework"], "vllm")
+            self.assertEqual(manifest["final_status"], "completed")
 
 
 if __name__ == "__main__":

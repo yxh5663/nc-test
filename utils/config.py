@@ -136,6 +136,8 @@ class AppConfig:
     resume: bool
     sglang_server_command: tuple[str, ...]
     sglang_benchmark_command: tuple[str, ...]
+    vllm_server_command: tuple[str, ...]
+    vllm_benchmark_command: tuple[str, ...]
 
     @property
     def visible_device_ids(self) -> tuple[str, ...]:
@@ -171,6 +173,8 @@ class AppConfig:
 
     def runtime_environment(self) -> dict[str, str]:
         env = dict(os.environ)
+        for name in _RESERVED_ENV_NAMES:
+            env.pop(name, None)
         env.update(self.configured_environment())
         return env
 
@@ -178,13 +182,37 @@ class AppConfig:
         """Environment overrides shared by capability checks, server and benchmark."""
         env = dict(self.extra_env_vars)
         backend = self.gpu_backend.lower()
+        if self.pytorch_alloc_conf:
+            env["PYTORCH_ALLOC_CONF"] = self.pytorch_alloc_conf
         if backend == "cuda":
             env["CUDA_VISIBLE_DEVICES"] = self.gpu_visible_devices
-            env["PYTORCH_CUDA_ALLOC_CONF"] = self.pytorch_alloc_conf
-        elif backend in {"rocm", "hip"}:
+            # Compatibility alias for PyTorch releases predating PYTORCH_ALLOC_CONF.
+            if self.pytorch_alloc_conf:
+                env["PYTORCH_CUDA_ALLOC_CONF"] = self.pytorch_alloc_conf
+        elif backend == "rocm":
             env["HIP_VISIBLE_DEVICES"] = self.gpu_visible_devices
-            env["PYTORCH_HIP_ALLOC_CONF"] = self.pytorch_alloc_conf
+            env["ROCR_VISIBLE_DEVICES"] = self.gpu_visible_devices
+            env["GPU_DEVICE_ORDINAL"] = self.gpu_visible_devices
+            # Hygon/ROCm PyTorch distributions vary in the legacy alias they keep.
+            if self.pytorch_alloc_conf:
+                env["PYTORCH_HIP_ALLOC_CONF"] = self.pytorch_alloc_conf
         return env
+
+    @property
+    def server_command(self) -> tuple[str, ...]:
+        return (
+            self.sglang_server_command
+            if self.framework == "sglang"
+            else self.vllm_server_command
+        )
+
+    @property
+    def benchmark_command(self) -> tuple[str, ...]:
+        return (
+            self.sglang_benchmark_command
+            if self.framework == "sglang"
+            else self.vllm_benchmark_command
+        )
 
     def manifest_environment(self) -> dict[str, Any]:
         """Return reproducible environment metadata without exposing secrets."""
@@ -247,6 +275,9 @@ _RESERVED_ENV_NAMES = frozenset(
     {
         "CUDA_VISIBLE_DEVICES",
         "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "GPU_DEVICE_ORDINAL",
+        "PYTORCH_ALLOC_CONF",
         "PYTORCH_CUDA_ALLOC_CONF",
         "PYTORCH_HIP_ALLOC_CONF",
     }
@@ -401,6 +432,12 @@ def load_config(path: str | Path) -> AppConfig:
         raise ConfigError(f"配置文件不存在: {config_path}")
     scalars, arrays = _load_raw(config_path)
 
+    framework = scalars.get("FRAMEWORK", "sglang").strip().lower()
+    if framework not in {"sglang", "vllm"}:
+        raise ConfigError(
+            f"FRAMEWORK 只能是 sglang 或 vllm，当前为 {framework!r}"
+        )
+
     model_entries = _ordered_array(arrays.get("MODELS", {}))
     if not model_entries:
         raise ConfigError("MODELS 不能为空")
@@ -423,12 +460,23 @@ def load_config(path: str | Path) -> AppConfig:
         served_name = _model_value(
             arrays, "SERVED_MODEL_NAMES", key, inferred_name
         )
+        extra_array_name = (
+            "MODEL_SGLANG_EXTRA_ARGS"
+            if framework == "sglang"
+            else "MODEL_VLLM_EXTRA_ARGS"
+        )
+        if extra_array_name in arrays:
+            extra_text = _model_value(arrays, extra_array_name, key)
+        else:
+            # Backward-compatible fallback for configs created before framework-
+            # specific extra arguments were introduced.
+            extra_text = _model_value(arrays, "MODEL_EXTRA_ARGS", key)
         try:
-            extra_args = tuple(
-                shlex.split(_model_value(arrays, "MODEL_EXTRA_ARGS", key))
-            )
+            extra_args = tuple(shlex.split(extra_text))
         except ValueError as exc:
-            raise ConfigError(f"模型 {key!r} 的 MODEL_EXTRA_ARGS 无法解析: {exc}") from exc
+            raise ConfigError(
+                f"模型 {key!r} 的 {extra_array_name} 无法解析: {exc}"
+            ) from exc
         models.append(
             ModelConfig(
                 key=key,
@@ -479,11 +527,10 @@ def load_config(path: str | Path) -> AppConfig:
     if not artifact_root.is_absolute():
         artifact_root = config_path.parent / artifact_root
 
-    framework = scalars.get("FRAMEWORK", "sglang").strip().lower()
-    if framework != "sglang":
-        raise ConfigError(f"当前仅实现 FRAMEWORK=sglang，收到 {framework!r}")
     backend = scalars.get("GPU_BACKEND", "cuda").strip().lower()
-    if backend not in {"cuda", "rocm", "hip", "cpu"}:
+    if backend == "hip":
+        backend = "rocm"
+    if backend not in {"cuda", "rocm", "cpu"}:
         raise ConfigError(f"不支持 GPU_BACKEND={backend!r}")
     client_host = scalars.get("CLIENT_HOST", "127.0.0.1").strip()
     if client_host in {"0.0.0.0", "::"}:
@@ -492,17 +539,31 @@ def load_config(path: str | Path) -> AppConfig:
     if num_prompts_mode not in {"fixed", "multiplier"}:
         raise ConfigError("NUM_PROMPTS_MODE 只能是 fixed 或 multiplier")
 
-    server_command_text = scalars.get("SGLANG_SERVER_COMMAND", "sglang serve")
-    benchmark_command_text = scalars.get("SGLANG_BENCHMARK_COMMAND", "")
+    sglang_server_text = scalars.get("SGLANG_SERVER_COMMAND", "sglang serve")
+    sglang_benchmark_text = scalars.get("SGLANG_BENCHMARK_COMMAND", "")
+    vllm_server_text = scalars.get("VLLM_SERVER_COMMAND", "vllm serve")
+    vllm_benchmark_text = scalars.get(
+        "VLLM_BENCHMARK_COMMAND", "vllm bench serve"
+    )
     try:
-        server_command = tuple(shlex.split(server_command_text))
-        benchmark_command = tuple(shlex.split(benchmark_command_text))
+        sglang_server_command = tuple(shlex.split(sglang_server_text))
+        sglang_benchmark_command = tuple(shlex.split(sglang_benchmark_text))
+        vllm_server_command = tuple(shlex.split(vllm_server_text))
+        vllm_benchmark_command = tuple(shlex.split(vllm_benchmark_text))
     except ValueError as exc:
-        raise ConfigError(f"SGLang 命令解析失败: {exc}") from exc
-    if not server_command:
+        raise ConfigError(f"框架命令解析失败: {exc}") from exc
+    if not sglang_server_command:
         raise ConfigError("SGLANG_SERVER_COMMAND 不能为空")
-    if not benchmark_command:
-        benchmark_command = (sys.executable, "-m", "sglang.benchmark.serving")
+    if not sglang_benchmark_command:
+        sglang_benchmark_command = (
+            sys.executable,
+            "-m",
+            "sglang.benchmark.serving",
+        )
+    if not vllm_server_command:
+        raise ConfigError("VLLM_SERVER_COMMAND 不能为空")
+    if not vllm_benchmark_command:
+        raise ConfigError("VLLM_BENCHMARK_COMMAND 不能为空")
 
     extra_env_vars = tuple(sorted(arrays.get("ENV_VARS", {}).items()))
     for name, value in extra_env_vars:
@@ -605,7 +666,9 @@ def load_config(path: str | Path) -> AppConfig:
             scalars.get("TRUST_REMOTE_CODE", "false"), "TRUST_REMOTE_CODE"
         ),
         chat_template=scalars.get("CHAT_TEMPLATE", ""),
-        benchmark_backend=scalars.get("BENCHMARK_BACKEND", "sglang"),
+        benchmark_backend=(
+            scalars.get("BENCHMARK_BACKEND", "").strip() or framework
+        ),
         dataset_name=scalars.get("DATASET_NAME", "random-ids"),
         random_range_ratio=_as_float(
             scalars.get("RANDOM_RANGE_RATIO", "1"), "RANDOM_RANGE_RATIO"
@@ -632,8 +695,10 @@ def load_config(path: str | Path) -> AppConfig:
         ),
         fail_fast=_as_bool(scalars.get("FAIL_FAST", "false"), "FAIL_FAST"),
         resume=_as_bool(scalars.get("RESUME", "false"), "RESUME"),
-        sglang_server_command=server_command,
-        sglang_benchmark_command=benchmark_command,
+        sglang_server_command=sglang_server_command,
+        sglang_benchmark_command=sglang_benchmark_command,
+        vllm_server_command=vllm_server_command,
+        vllm_benchmark_command=vllm_benchmark_command,
     )
     config.cases()
     model_keys = [model.key for model in config.models]

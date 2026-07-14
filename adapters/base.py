@@ -38,6 +38,18 @@ class BenchmarkAdapter(ABC):
     def probe_capabilities(self) -> "CliCapabilities":
         raise NotImplementedError
 
+    @abstractmethod
+    def build_command(
+        self, case: object, raw_dir: Path, result_stem: str
+    ) -> "BenchmarkCommand":
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class BenchmarkCommand:
+    command: tuple[str, ...]
+    expected_structured_path: Path | None
+
 
 @dataclass(frozen=True)
 class CliCapabilities:
@@ -110,6 +122,6 @@ def validate_extra_arguments(
     )
     if unsupported:
         raise CapabilityError(
-            "当前 SGLang CLI 不支持 MODEL_EXTRA_ARGS 中的参数: "
+            "当前框架 CLI 不支持所选 MODEL_*_EXTRA_ARGS 中的参数: "
             + ", ".join(unsupported)
         )

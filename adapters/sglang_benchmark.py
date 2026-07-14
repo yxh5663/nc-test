@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from adapters.base import BenchmarkAdapter, CapabilityError, CliCapabilities
+from adapters.base import (
+    BenchmarkAdapter,
+    BenchmarkCommand,
+    CapabilityError,
+    CliCapabilities,
+)
 from utils.config import AppConfig, BenchmarkCase, ModelConfig
-
-
-@dataclass(frozen=True)
-class BenchmarkCommand:
-    command: tuple[str, ...]
-    expected_structured_path: Path | None
 
 
 class SGLangBenchmarkAdapter(BenchmarkAdapter):

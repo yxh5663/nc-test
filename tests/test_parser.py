@@ -71,6 +71,30 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed.metrics.duration_s, 1.0)
         self.assertTrue(parsed.source.startswith("json:"))
 
+    def test_vllm_structured_peak_metric_names(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vllm.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "duration": 1.5,
+                        "request_throughput": 2,
+                        "output_throughput": 3,
+                        "total_token_throughput": 4,
+                        "max_concurrent_requests": 8,
+                        "max_output_tokens_per_s": 12,
+                        "mean_ttft_ms": 5,
+                        "mean_tpot_ms": 6,
+                        "mean_itl_ms": 7,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            parsed = parse_structured(path)
+        self.assertTrue(parsed.valid, parsed)
+        self.assertEqual(parsed.metrics.peak_concurrent_requests, 8.0)
+        self.assertEqual(parsed.metrics.peak_output_token_throughput, 12.0)
+
     def test_missing_required_metrics_is_invalid_not_zero(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "partial.log"
