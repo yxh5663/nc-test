@@ -703,10 +703,12 @@ def load_config(path: str | Path) -> AppConfig:
     config.cases()
     model_keys = [model.key for model in config.models]
     if len(model_keys) != len(set(model_keys)):
-        raise ConfigError("MODELS 中存在重复 key")
+        raise ConfigError("MODELS 中存在重复测试配置 key")
     filesystem_names = [safe_component(model.display_name) for model in config.models]
     if len(filesystem_names) != len(set(filesystem_names)):
-        raise ConfigError("多个模型显示名会映射到相同文件目录，请调整 MODEL_DISPLAY_NAMES")
+        raise ConfigError(
+            "多个测试配置显示名会映射到相同文件目录，请调整 MODEL_DISPLAY_NAMES"
+        )
     if config.port > 65535:
         raise ConfigError("PORT 必须 <= 65535")
     if not 0 < config.gpu_memory_fraction <= 1:
@@ -728,7 +730,9 @@ def select_models(config: AppConfig, requested: str | None) -> tuple[ModelConfig
         available = ", ".join(model.display_name for model in config.models)
         raise ConfigError(f"未知模型 {requested!r}；可用模型: {available}")
     if len(matches) > 1:
-        raise ConfigError(f"模型选择 {requested!r} 不唯一")
+        raise ConfigError(
+            f"测试配置选择 {requested!r} 不唯一，请使用唯一的配置 key 或显示名"
+        )
     return matches
 
 

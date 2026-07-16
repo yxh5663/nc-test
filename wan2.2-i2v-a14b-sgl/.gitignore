@@ -1,0 +1,13 @@
+# WAN 自动化运行产物
+/logs/
+/runtime/
+/manifests/
+/results/
+/outputs/
+/inputs/uploads/
+
+# 当前目录中的历史手工产物也不应继续加入版本控制
+/out/
+/serve.log
+/*.mp4
+/*.jsonl

@@ -8,3 +8,6 @@ logs/
 results/
 manifests/
 .artifacts/
+.tmp/
+.tmp-tests/
+.tmp-wan-tests/

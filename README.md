@@ -2,13 +2,27 @@
 
 本项目把原有的三个手工脚本工程化为一个可运行、可恢复、可扩展的推理性能测试闭环。当前正式支持 SGLang 和 vLLM 两套推理框架，以及 NVIDIA CUDA、海光 DCU/AMD ROCm(HIP) 两类 GPU 环境。服务启动、完全就绪检测、预热、测试矩阵遍历、指标解析、CSV 持久化、失败记录、状态更新及服务回收均由同一个主控程序完成。
 
-默认入口只有一个，正式任务会通过 `nohup` 转入后台并立即返回 PID 和日志路径：
+LLM 测试的默认入口只有一个，正式任务会通过 `nohup` 转入后台并立即返回 PID 和日志路径：
 
 ```bash
 bash start.sh
 ```
 
 原始脚本没有删除，完整参考副本位于 `legacy/`，工作区根目录中的原文件也保持不变。
+
+## WAN2.2 I2V 测试入口
+
+WAN 图生视频测试已经集成到本项目，但不复用 LLM 的 `config.sh`、`start.sh` 和 token 指标。它有独立入口：
+
+```bash
+cd wan2.2-i2v-a14b-sgl
+# 先修改本目录的 config.sh
+bash start.sh
+```
+
+WAN 主控会独立完成 SGLang diffusion 服务启动、完整就绪检测、预热、异步提交与轮询 `/v1/videos`、结果落盘和服务进程组回收。部署通过 `add_wan_case` 配置，视频负载通过 `add_wan_workload` 配置；支持 CUDA、ROCm/海光 DCU、后台或前台运行、dry-run、validate、按 case 选择和 resume。
+
+与 LLM 测试的主要区别是：WAN 使用图片数据集和视频生成参数，指标为请求/视频吞吐及视频请求延迟，不包含 token 吞吐、TTFT、TPOT 或 ITL。完整配置、运行命令、产物说明和排错方法见 [WAN2.2 I2V 测试说明](wan2.2-i2v-a14b-sgl/README.md)。该目录原有的 `sgl-wan-yxh.sh`、`bench.sh`、`curl.sh`、`noserve.sh` 等脚本仅保留为手工参考，正式自动化测试请使用本目录的 `config.sh` 和 `start.sh`。
 
 ## 工作流程
 
@@ -127,110 +141,107 @@ bash start.sh --dry-run
 
 ## 配置模型
 
-所有配置只修改 `config.sh`。一个模型至少需要加入 `MODELS` 和各关联数组：
+所有模型测试配置只修改 `config.sh`。脚本提供两种写法：
+
+- `add_model`：一个模型只测试一组参数。
+- `add_model_case`：同一个模型目录测试多组 TP/PP/DP/EP 或额外参数。
+
+### 一个模型测试一组参数
 
 ```bash
-QWEN35_FP8_KEY="Qwen3.5-27B-FP8"
-ANOTHER_MODEL_KEY="Another-Model"
-
-MODELS=(
-    "${QWEN35_FP8_KEY}"
-    "${ANOTHER_MODEL_KEY}"
-)
-
-declare -A MODEL_DISPLAY_NAMES=(
-    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
-    ["${ANOTHER_MODEL_KEY}"]="另一个模型"
-)
-declare -A MODEL_PATHS=(
-    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
-    ["${ANOTHER_MODEL_KEY}"]="/data2/another-model"
-)
-declare -A TOKENIZER_PATHS=(
-    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
-    ["${ANOTHER_MODEL_KEY}"]="/data2/another-tokenizer"
-)
-declare -A SERVED_MODEL_NAMES=(
-    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
-    ["${ANOTHER_MODEL_KEY}"]="another-served-name"
-)
+add_model \
+    "Qwen3.5-27B" \
+    "4" "1" "1" "1" \
+    "qwen3" "qwen3_coder" \
+    "--mamba-scheduler-strategy extra_buffer" \
+    ""
 ```
 
-每增加一个模型，就在每个模型关联数组中增加一行同 key 的配置；`MODELS` 中的顺序就是测试顺序。完整双模型写法示例：
+参数依次是：
+
+```text
+模型目录名 TP PP DP EP reasoning_parser tool_call_parser SGLang额外参数 vLLM额外参数
+```
+
+默认权重和 tokenizer 路径都是 `MODEL_ROOT/<模型目录名>`，默认 served name 和模型目录名相同。
+
+### 同一个模型测试 TP4 和 TP8
+
+同一个模型的每组测试必须有唯一的“测试配置名”，但真实模型目录名可以重复：
 
 ```bash
-QWEN35_FP8_KEY="Qwen3.5-27B-FP8"
-MODEL_B_KEY="Model-B"
+add_model_case \
+    "Qwen3.5-27B-TP4" \
+    "Qwen3.5-27B" \
+    "4" "1" "1" "1" \
+    "qwen3" "qwen3_coder" \
+    "--mamba-scheduler-strategy extra_buffer" \
+    ""
 
-MODELS=(
-    "${QWEN35_FP8_KEY}"
-    "${MODEL_B_KEY}"
-)
-
-declare -A MODEL_DISPLAY_NAMES=(
-    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
-    ["${MODEL_B_KEY}"]="Model-B"
-)
-declare -A MODEL_PATHS=(
-    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
-    ["${MODEL_B_KEY}"]="/data2/Model-B"
-)
-declare -A TOKENIZER_PATHS=(
-    ["${QWEN35_FP8_KEY}"]="/data1/Qwen3.5-27B-FP8"
-    ["${MODEL_B_KEY}"]="/data2/Model-B"
-)
-declare -A SERVED_MODEL_NAMES=(
-    ["${QWEN35_FP8_KEY}"]="Qwen3.5-27B-FP8"
-    ["${MODEL_B_KEY}"]="model-b"
-)
-declare -A MODEL_TP=(
-    ["${QWEN35_FP8_KEY}"]="8"
-    ["${MODEL_B_KEY}"]="4"
-)
-declare -A MODEL_PP=(
-    ["${QWEN35_FP8_KEY}"]="1"
-    ["${MODEL_B_KEY}"]="1"
-)
-declare -A MODEL_DP=(
-    ["${QWEN35_FP8_KEY}"]="1"
-    ["${MODEL_B_KEY}"]="1"
-)
-declare -A MODEL_EP=(
-    ["${QWEN35_FP8_KEY}"]="8"
-    ["${MODEL_B_KEY}"]="1"
-)
-declare -A MODEL_REASONING_PARSER=(
-    ["${QWEN35_FP8_KEY}"]="qwen3"
-    ["${MODEL_B_KEY}"]=""
-)
-declare -A MODEL_TOOL_CALL_PARSER=(
-    ["${QWEN35_FP8_KEY}"]="qwen3_coder"
-    ["${MODEL_B_KEY}"]=""
-)
-declare -A MODEL_SGLANG_EXTRA_ARGS=(
-    ["${QWEN35_FP8_KEY}"]="--mamba-scheduler-strategy extra_buffer"
-    ["${MODEL_B_KEY}"]=""
-)
-declare -A MODEL_VLLM_EXTRA_ARGS=(
-    ["${QWEN35_FP8_KEY}"]=""
-    ["${MODEL_B_KEY}"]=""
-)
+add_model_case \
+    "Qwen3.5-27B-TP8" \
+    "Qwen3.5-27B" \
+    "8" "1" "1" "1" \
+    "qwen3" "qwen3_coder" \
+    "--mamba-scheduler-strategy extra_buffer" \
+    ""
 ```
 
-示例中的 Model-B 并行度、parser 和额外参数只是写法演示，必须根据实际模型和当前框架版本调整。
+两组配置都会读取：
 
-四类名称互不混用：
+```text
+/data1/Qwen3.5-27B
+```
 
-- `MODELS` 的元素是稳定配置 key。
-- `MODEL_DISPLAY_NAMES` 是 CSV 与界面使用的显示名，可显式覆盖。
-- `MODEL_PATHS` 是权重路径。
-- `SERVED_MODEL_NAMES` 是 OpenAI API 中的模型 ID。
-- `TOKENIZER_PATHS` 可与权重路径不同；未配置时回退到全局 `TOKENIZER_PATH`，再回退到模型路径。
+但会分别形成：
+
+```text
+Qwen3.5-27B-TP4  -> DP1_PP1_TP4_EP1
+Qwen3.5-27B-TP8  -> DP1_PP1_TP8_EP1
+```
+
+程序严格顺序执行：启动 TP4 服务、完成全部矩阵、停止服务，再启动 TP8 服务。因此只需要准备最大单组配置所需的 8 张 GPU，不需要为两组配置准备 12 张 GPU。`GPU_VISIBLE_DEVICES` 必须至少包含 8 张卡。
+
+测试配置名同时作为默认展示名和产物目录名，所以两组配置的 CSV、日志、manifest、状态文件和断点恢复信息不会覆盖。使用 `--model` 只运行其中一组时，传唯一配置名：
+
+```bash
+bash start.sh --model Qwen3.5-27B-TP8
+```
+
+`add_model_case` 的完整参数顺序是：
+
+```text
+测试配置名 模型目录名 TP PP DP EP reasoning_parser tool_call_parser SGLang额外参数 vLLM额外参数
+```
+
+末尾还可以依次追加四个可选参数：
+
+```text
+模型路径 tokenizer路径 served_name 展示名
+```
+
+例如模型不在 `MODEL_ROOT` 下时：
+
+```bash
+add_model_case \
+    "Qwen3.5-27B-TP8" "Qwen3.5-27B" \
+    "8" "1" "1" "1" "qwen3" "qwen3_coder" "" "" \
+    "/data2/models/Qwen3.5-27B" \
+    "/data2/models/Qwen3.5-27B" \
+    "Qwen3.5-27B" \
+    "Qwen3.5-27B-TP8"
+```
+
+各名称的含义：
+
+- 测试配置名是唯一 key，用于选择配置、命名产物和恢复任务。
+- 模型目录名决定默认模型路径、tokenizer 路径和 served name，可以重复。
+- 展示名写入 CSV 和界面；默认等于测试配置名，必须能形成唯一目录。
+- served name 是服务 OpenAI API 中的模型 ID，同一个模型的多组配置可以相同。
+- 模型路径和 tokenizer 路径可以显式覆盖，也可以相同。
 - 文件和目录使用经过安全化的显示名，不会把模型路径中的 `/`、空格或特殊字符直接作为目录层级。
 
-如果 `MODEL_PATHS` 未给某个 key 配值，而 `MODELS` 元素本身是路径，系统会从该路径末段推导默认模型名。建议生产配置仍显式填写所有映射，便于复现。
-
-多模型严格顺序执行：加载 A、测试 A、停止 A，再加载和测试 B；不会默认同时占用 GPU。
+原来的 `add_model` 完全兼容；它等价于测试配置名和模型目录名相同的 `add_model_case`。不同模型以及同模型的多组配置都会按书写顺序严格串行执行。
 
 ## TP、PP、DP、EP 与模型选项
 

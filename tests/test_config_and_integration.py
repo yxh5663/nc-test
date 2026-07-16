@@ -16,7 +16,8 @@ from adapters.vllm_benchmark import VLLMBenchmarkAdapter
 from adapters.vllm_server import VLLMServerAdapter
 from benchmark.result_writer import CSV_FIELDS
 from orchestrator import Orchestrator
-from utils.config import load_config
+from utils.config import load_config, select_models
+from utils.naming import ArtifactPaths, make_run_id
 from utils.status import read_json
 
 
@@ -67,6 +68,42 @@ class ConfigAndIntegrationTests(unittest.TestCase):
         self.assertNotIn("--served-model-name", legacy.command)
         legacy_model_index = legacy.command.index("--model")
         self.assertEqual(legacy.command[legacy_model_index + 1], model.model_path)
+
+    def test_same_model_path_supports_multiple_parallel_cases(self) -> None:
+        config = load_config(ROOT / "tests" / "config.multi_case.mock.sh")
+        tp4, tp8 = config.models
+
+        self.assertEqual(tp4.key, "shared-tp4")
+        self.assertEqual(tp8.key, "shared-tp8")
+        self.assertEqual(tp4.model_path, tp8.model_path)
+        self.assertEqual(tp4.tokenizer_path, tp8.tokenizer_path)
+        self.assertEqual(tp4.served_model_name, tp8.served_model_name)
+        self.assertEqual((tp4.tp, tp8.tp), (4, 8))
+        self.assertEqual(
+            (tp4.parallel_mode, tp8.parallel_mode),
+            ("DP1_PP1_TP4_EP1", "DP1_PP1_TP8_EP1"),
+        )
+        self.assertEqual(select_models(config, "shared-tp4"), (tp4,))
+        self.assertEqual(select_models(config, "shared-tp8"), (tp8,))
+        self.assertNotEqual(
+            config.compatibility_hash(tp4), config.compatibility_hash(tp8)
+        )
+
+        timestamp = "2026-01-01-00-00-00"
+        tp4_paths = ArtifactPaths(
+            config.artifact_root,
+            tp4.display_name,
+            make_run_id(tp4.display_name, timestamp),
+            timestamp,
+        )
+        tp8_paths = ArtifactPaths(
+            config.artifact_root,
+            tp8.display_name,
+            make_run_id(tp8.display_name, timestamp),
+            timestamp,
+        )
+        self.assertNotEqual(tp4_paths.result_dir, tp8_paths.result_dir)
+        self.assertNotEqual(tp4_paths.manifest_path, tp8_paths.manifest_path)
 
     def test_rocm_environment_is_synchronized_and_cuda_state_is_removed(self) -> None:
         config = load_config(ROOT / "config.sh")

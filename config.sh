@@ -2,68 +2,97 @@
 # shellcheck shell=bash
 # 本文件是服务启动、压测、命名和结果保存的唯一配置来源。
 
-# 每个模型只在这里定义一次配置 key；下面所有关联数组引用同一变量。
-MODEL_1="Qwen3.5-35B-A3B"
-MODEL_2="Qwen3.5-27B"
+# 模型默认位于 MODEL_ROOT/<模型目录名>。如果某个模型不遵循此规则，可在
+# add_model/add_model_case 末尾使用可选参数单独覆盖路径和名称。
+MODEL_ROOT="/data1"
 
-# 多模型时继续定义其他 *_KEY，并按期望的测试顺序加入 MODELS。
-MODELS=(
-    "${MODEL_1}"
-    "${MODEL_2}"
-)
+# add_model 适合每个模型只测一组参数，参数顺序：
+#   模型目录名 TP PP DP EP reasoning_parser tool_call_parser SGLang额外参数 vLLM额外参数
+#   可选参数（第 10～13 个）：模型路径 tokenizer路径 served_name 展示名。
+#
+# add_model_case 用于同一个模型测试多组参数，参数顺序：
+#   测试配置名 模型目录名 TP PP DP EP reasoning_parser tool_call_parser
+#   SGLang额外参数 vLLM额外参数
+#   可选参数（第 11～14 个）：模型路径 tokenizer路径 served_name 展示名。
+# 测试配置名必须唯一；模型目录名可以重复。下方关联数组会自动生成。
+MODELS=()
+declare -A MODEL_DISPLAY_NAMES=()
+declare -A MODEL_PATHS=()
+declare -A TOKENIZER_PATHS=()
+declare -A SERVED_MODEL_NAMES=()
+declare -A MODEL_TP=()
+declare -A MODEL_PP=()
+declare -A MODEL_DP=()
+declare -A MODEL_EP=()
+declare -A MODEL_REASONING_PARSER=()
+declare -A MODEL_TOOL_CALL_PARSER=()
+declare -A MODEL_SGLANG_EXTRA_ARGS=()
+declare -A MODEL_VLLM_EXTRA_ARGS=()
 
+add_model_case() {
+    if (( $# < 10 || $# > 14 )); then
+        printf 'add_model_case 需要 10 个必填参数和最多 4 个可选参数，当前收到 %s 个\n' "$#" >&2
+        return 2
+    fi
 
-# key 是配置标识；MODEL_DISPLAY_NAMES 可覆盖最终展示名。
-declare -A MODEL_DISPLAY_NAMES=(
-    ["${MODEL_1}"]="${MODEL_1}"
-    ["${MODEL_2}"]="${MODEL_2}"
-)
-declare -A MODEL_PATHS=(
-    ["${MODEL_1}"]="/data1/${MODEL_1}"
-    ["${MODEL_2}"]="/data1/${MODEL_2}"
-)
-declare -A TOKENIZER_PATHS=(
-    ["${MODEL_1}"]="/data1/${MODEL_1}"
-    ["${MODEL_2}"]="/data1/${MODEL_2}"
-)
-declare -A SERVED_MODEL_NAMES=(
-    ["${MODEL_1}"]="${MODEL_1}"
-    ["${MODEL_2}"]="${MODEL_2}"
-)
-declare -A MODEL_TP=(
-    ["${MODEL_1}"]="4"
-    ["${MODEL_2}"]="4"
-)
-declare -A MODEL_PP=(
-    ["${MODEL_1}"]="1"
-    ["${MODEL_2}"]="1"
-)
-declare -A MODEL_DP=(
-    ["${MODEL_1}"]="1"
-    ["${MODEL_2}"]="1"
-)
-declare -A MODEL_EP=(
-    ["${MODEL_1}"]="1"
-    ["${MODEL_2}"]="1"
-)
-declare -A MODEL_REASONING_PARSER=(
-    ["${MODEL_1}"]="qwen3"
-    ["${MODEL_2}"]="qwen3"
-)
-declare -A MODEL_TOOL_CALL_PARSER=(
-    ["${MODEL_1}"]="qwen3_coder"
-    ["${MODEL_2}"]="qwen3_coder"
-)
-# 只传给 SGLang 服务的模型额外参数。
-declare -A MODEL_SGLANG_EXTRA_ARGS=(
-    ["${MODEL_1}"]="--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache"
-    ["${MODEL_2}"]="--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache"
-)
-# 只传给 vLLM 服务的模型额外参数；没有额外参数时保留空字符串。
-declare -A MODEL_VLLM_EXTRA_ARGS=(
-    ["${MODEL_1}"]=""
-    ["${MODEL_2}"]=""
-)
+    local key="$1"
+    local model_name="$2"
+    if [[ -z "${key}" ]]; then
+        printf 'add_model_case 的测试配置名不能为空\n' >&2
+        return 2
+    fi
+    if [[ -z "${model_name}" ]]; then
+        printf 'add_model_case 的模型目录名不能为空\n' >&2
+        return 2
+    fi
+
+    local existing_key
+    for existing_key in "${MODELS[@]}"; do
+        if [[ "${existing_key}" == "${key}" ]]; then
+            printf 'add_model_case 的测试配置名不能重复：%s\n' "${key}" >&2
+            return 2
+        fi
+    done
+
+    local model_path="${11:-${MODEL_ROOT%/}/${model_name}}"
+    local tokenizer_path="${12:-${model_path}}"
+    local served_name="${13:-${model_name}}"
+    local display_name="${14:-${key}}"
+
+    MODELS+=("${key}")
+    MODEL_DISPLAY_NAMES["${key}"]="${display_name}"
+    MODEL_PATHS["${key}"]="${model_path}"
+    TOKENIZER_PATHS["${key}"]="${tokenizer_path}"
+    SERVED_MODEL_NAMES["${key}"]="${served_name}"
+    MODEL_TP["${key}"]="$3"
+    MODEL_PP["${key}"]="$4"
+    MODEL_DP["${key}"]="$5"
+    MODEL_EP["${key}"]="$6"
+    MODEL_REASONING_PARSER["${key}"]="$7"
+    MODEL_TOOL_CALL_PARSER["${key}"]="$8"
+    MODEL_SGLANG_EXTRA_ARGS["${key}"]="$9"
+    MODEL_VLLM_EXTRA_ARGS["${key}"]="${10}"
+}
+
+add_model() {
+    if (( $# < 9 || $# > 13 )); then
+        printf 'add_model 需要 9 个必填参数和最多 4 个可选参数，当前收到 %s 个\n' "$#" >&2
+        return 2
+    fi
+
+    local model_name="$1"
+    add_model_case "${model_name}" "${model_name}" "${@:2}"
+}
+
+# 每个模型只测一组参数时继续使用 add_model。
+add_model "Qwen3.5-35B-A3B" "4" "1" "1" "1" "qwen3" "qwen3_coder" "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" ""
+add_model "Qwen3.5-27B"     "4" "1" "1" "1" "qwen3" "qwen3_coder" "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" ""
+
+# 同一个模型测试多组参数时使用 add_model_case；第一列是唯一测试配置名，
+# 第二列才是 MODEL_ROOT 下的真实模型目录名。下面示例按需取消注释，并确保
+# GPU_VISIBLE_DEVICES 至少包含 8 张卡。
+# add_model_case "Qwen3.5-27B-TP4" "Qwen3.5-27B" "4" "1" "1" "1" "qwen3" "qwen3_coder" "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" ""
+# add_model_case "Qwen3.5-27B-TP8" "Qwen3.5-27B" "8" "1" "1" "1" "qwen3" "qwen3_coder" "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" ""
 
 # 推理框架：sglang 或 vllm。
 FRAMEWORK="sglang"
