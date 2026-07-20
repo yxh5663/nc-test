@@ -85,9 +85,16 @@ add_model() {
 }
 
 # 每个模型只测一组参数时继续使用 add_model。
-add_model "Qwen3.5-35B-A3B" "4" "1" "1" "1" "qwen3" "qwen3_coder" "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" ""
-add_model "Qwen3.5-27B"     "4" "1" "1" "1" "qwen3" "qwen3_coder" "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" ""
-
+add_model "Qwen3.5-35B-A3B" \
+            "4" "1" "1" "1" \
+            "qwen3" "qwen3_coder" \
+            "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" \
+            ""
+add_model "Qwen3.5-27B" \
+            "4" "1" "1" "1" \
+            "qwen3" "qwen3_coder" \
+            "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" \
+            ""
 # 同一个模型测试多组参数时使用 add_model_case；第一列是唯一测试配置名，
 # 第二列才是 MODEL_ROOT 下的真实模型目录名。下面示例按需取消注释，并确保
 # GPU_VISIBLE_DEVICES 至少包含 8 张卡。
@@ -180,6 +187,19 @@ MAX_CONCURRENCIES=(
 NUM_PROMPTS_MODE="fixed"
 NUM_PROMPTS_FIXED="100"
 NUM_PROMPTS_MULTIPLIER="5"
+
+# 按 mean 延迟阈值提前结束当前并发轮次，默认关闭。
+# 一轮是同一个 input/output/request_rate 下按 MAX_CONCURRENCIES 顺序执行的测试；
+# 触发后保留当前结果、跳过本轮后续并发，并继续下一轮。
+EARLY_STOP_ENABLED="false"
+# 多个所选指标使用 and（全部超过）或 or（任意一个超过）连接。
+EARLY_STOP_OPERATOR="and"
+# 标量字符串，使用逗号或空格分隔；只允许 ttft、tpot、itl，且不能重复。
+EARLY_STOP_METRICS="ttft,tpot,itl"
+# 阈值单位均为毫秒；启用时，所选指标的阈值必须是有限正数。
+EARLY_STOP_MEAN_TTFT_MS="5000"
+EARLY_STOP_MEAN_TPOT_MS="50"
+EARLY_STOP_MEAN_ITL_MS="20"
 
 FAIL_FAST="false"
 RESUME="false"

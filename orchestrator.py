@@ -24,7 +24,12 @@ from adapters.factory import (
     create_adapters,
 )
 from adapters.sglang_server import ServerStartupError
-from benchmark.parser import ParseResult, parse_benchmark_result
+from benchmark.early_stop import (
+    LatencyEarlyStopEvaluation,
+    evaluate_latency_early_stop,
+)
+from benchmark.metrics import BenchmarkMetrics
+from benchmark.parser import parse_benchmark_result
 from benchmark.result_writer import ResultWriter
 from benchmark.runner import BenchmarkExecution, BenchmarkRunner
 from utils.config import (
@@ -73,6 +78,7 @@ class ModelRunResult:
     completed_cases: int
     failed_cases: int
     error: str = ""
+    skipped_cases: int = 0
 
     @property
     def successful(self) -> bool:
@@ -121,6 +127,75 @@ def _failure_payload(
     if extra:
         payload.update(extra)
     return payload
+
+
+def _case_key_from_payload(
+    payload: Mapping[str, Any],
+) -> tuple[int, int, str, int, int]:
+    try:
+        case = BenchmarkCase(
+            input_len=int(payload["input"]),
+            output_len=int(payload["output"]),
+            request_rate=str(payload["request_rate"]),
+            max_concurrency=int(payload["max_concurrency"]),
+            num_prompts=int(payload["num_prompts"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ConfigError("manifest 中的提前停止组合格式无效") from exc
+    return case.key
+
+
+def _early_stop_skipped_keys(
+    manifest: Mapping[str, Any],
+    configured_cases: Sequence[BenchmarkCase],
+) -> set[tuple[int, int, str, int, int]]:
+    raw_cases = manifest.get("early_stop_skipped_cases", [])
+    if raw_cases is None:
+        return set()
+    if not isinstance(raw_cases, list):
+        raise ConfigError("manifest 的 early_stop_skipped_cases 必须是列表")
+    configured_keys = {case.key for case in configured_cases}
+    skipped: set[tuple[int, int, str, int, int]] = set()
+    for payload in raw_cases:
+        if not isinstance(payload, Mapping):
+            raise ConfigError("manifest 的提前停止组合必须是对象")
+        key = _case_key_from_payload(payload)
+        if key not in configured_keys:
+            raise ConfigError("manifest 的提前停止组合不在当前测试矩阵中")
+        skipped.add(key)
+    return skipped
+
+
+def _early_stop_summary(evaluation: LatencyEarlyStopEvaluation) -> str:
+    parts = []
+    for item in evaluation.comparisons:
+        value = "missing" if item.value_ms is None else f"{item.value_ms:g}ms"
+        parts.append(
+            f"{item.metric.upper()}={value}>{item.threshold_ms:g}ms:"
+            f"{str(item.exceeded).lower()}"
+        )
+    return f" {evaluation.operator.upper()} ".join(parts)
+
+
+def _early_stop_event(
+    case: BenchmarkCase,
+    evaluation: LatencyEarlyStopEvaluation,
+    skipped_cases: Sequence[BenchmarkCase],
+    *,
+    reconstructed_on_resume: bool = False,
+) -> dict[str, Any]:
+    return {
+        "timestamp": iso_now(),
+        "round": {
+            "input": case.input_len,
+            "output": case.output_len,
+            "request_rate": case.request_rate,
+        },
+        "trigger_case": case.to_dict(),
+        "evaluation": evaluation.to_dict(),
+        "skipped_cases": [candidate.to_dict() for candidate in skipped_cases],
+        "reconstructed_on_resume": reconstructed_on_resume,
+    }
 
 
 class Orchestrator:
@@ -235,6 +310,14 @@ class Orchestrator:
                 self.config.manifest_environment(), ensure_ascii=False, sort_keys=True
             )
         )
+        print(
+            "延迟提前停止: "
+            + json.dumps(
+                self.config.latency_early_stop.to_dict(),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
         for model in models:
             static_issues = validate_static(self.config, model)
             _log_issues(static_issues)
@@ -315,6 +398,9 @@ class Orchestrator:
             "server_command": list(server_command),
             "server_command_text": command_text(server_command),
             "test_matrix": [case.to_dict() for case in self.config.cases()],
+            "latency_early_stop": self.config.latency_early_stop.to_dict(),
+            "early_stop_events": [],
+            "early_stop_skipped_cases": [],
             "start_time": iso_now(),
             "end_time": "",
             "csv_path": str(paths.csv_path),
@@ -325,6 +411,7 @@ class Orchestrator:
             "config_snapshot_path": str(paths.config_snapshot_path),
             "successful_cases": 0,
             "failed_cases": 0,
+            "skipped_cases": 0,
             "final_status": "starting",
             "error": "",
             "compatibility": self.config.compatibility_dict(model),
@@ -350,6 +437,16 @@ class Orchestrator:
         expected = manifest.get("compatibility")
         if not isinstance(expected, dict):
             raise ConfigError("历史 manifest 缺少 compatibility，不能安全恢复")
+        expected = dict(expected)
+        if (
+            "latency_early_stop" not in expected
+            and not self.config.latency_early_stop.enabled
+        ):
+            # Manifests written before this feature are equivalent to the new
+            # default-disabled policy and remain safely resumable.
+            expected["latency_early_stop"] = (
+                self.config.latency_early_stop.to_dict()
+            )
         differences = diff_compatibility(
             expected, self.config.compatibility_dict(model)
         )
@@ -409,7 +506,7 @@ class Orchestrator:
         process_manager: ProcessManager,
         writer: ResultWriter,
         status: StatusStore,
-    ) -> bool:
+    ) -> BenchmarkMetrics | None:
         case_timestamp = local_timestamp()
         stem = benchmark_stem(
             model.display_name,
@@ -456,7 +553,7 @@ class Orchestrator:
             status.increment_failed()
             if not server_alive:
                 raise ServerStartupError("benchmark 期间服务进程退出")
-            return False
+            return None
 
         parsed = parse_benchmark_result(
             log_path,
@@ -488,7 +585,7 @@ class Orchestrator:
             status.increment_failed()
             if not server_alive:
                 raise ServerStartupError("解析结果时发现服务进程已退出")
-            return False
+            return None
 
         writer.append_success(model, case, parsed.metrics)
         status.increment_completed()
@@ -517,7 +614,7 @@ class Orchestrator:
             )
         if not server_alive:
             raise ServerStartupError("benchmark 完成后服务进程已退出")
-        return True
+        return parsed.metrics
 
     def run_model(
         self,
@@ -566,6 +663,106 @@ class Orchestrator:
         paths.create_directories()
         server_log = Path(str(manifest["server_log_path"]))
         writer = ResultWriter(paths.csv_path, paths.failures_path)
+        all_cases = self.config.cases()
+        persisted_skipped_keys = _early_stop_skipped_keys(manifest, all_cases)
+        completed_keys = set(writer.completed_keys)
+        configured_keys = {case.key for case in all_cases}
+        unsupported_completed = completed_keys - configured_keys
+        if unsupported_completed:
+            raise ConfigError(
+                "CSV 包含不在当前测试矩阵中的已完成组合，拒绝恢复: "
+                + repr(sorted(unsupported_completed))
+            )
+        overlap = persisted_skipped_keys & completed_keys
+        if overlap:
+            raise ConfigError(
+                "manifest 的提前停止组合与 CSV 已完成组合重叠，拒绝恢复: "
+                + repr(sorted(overlap))
+            )
+        if not self.config.latency_early_stop.enabled and persisted_skipped_keys:
+            raise ConfigError(
+                "当前提前停止规则未启用，但 manifest 包含提前停止跳过组合，拒绝恢复"
+            )
+
+        derived_skipped_keys: set[tuple[int, int, str, int, int]] = set()
+        derived_events: list[
+            tuple[
+                BenchmarkCase,
+                LatencyEarlyStopEvaluation,
+                list[BenchmarkCase],
+            ]
+        ] = []
+        if self.config.latency_early_stop.enabled:
+            for case_index, completed_case in enumerate(all_cases):
+                completed_metrics = writer.completed_metrics(completed_case)
+                if completed_metrics is None:
+                    continue
+                evaluation = evaluate_latency_early_stop(
+                    self.config.latency_early_stop,
+                    completed_metrics,
+                )
+                if not evaluation.triggered:
+                    continue
+                derived_skips = [
+                    candidate
+                    for candidate in all_cases[case_index + 1 :]
+                    if candidate.round_key == completed_case.round_key
+                    and candidate.key not in derived_skipped_keys
+                    and not writer.is_completed(candidate)
+                ]
+                if not derived_skips:
+                    continue
+                derived_skipped_keys.update(
+                    candidate.key for candidate in derived_skips
+                )
+                derived_events.append(
+                    (completed_case, evaluation, derived_skips)
+                )
+
+        unsupported_skips = persisted_skipped_keys - derived_skipped_keys
+        if unsupported_skips:
+            raise ConfigError(
+                "manifest 包含无法由当前 CSV 成功结果和提前停止规则推导的跳过组合，"
+                "拒绝恢复: "
+                + repr(sorted(unsupported_skips))
+            )
+
+        missing_skipped_keys = derived_skipped_keys - persisted_skipped_keys
+        reconstructed_events = [
+            _early_stop_event(
+                trigger_case,
+                evaluation,
+                [
+                    candidate
+                    for candidate in derived_skips
+                    if candidate.key in missing_skipped_keys
+                ],
+                reconstructed_on_resume=True,
+            )
+            for trigger_case, evaluation, derived_skips in derived_events
+            if any(
+                candidate.key in missing_skipped_keys
+                for candidate in derived_skips
+            )
+        ]
+        skipped_keys = derived_skipped_keys
+        manifest["early_stop_skipped_cases"] = [
+            configured.to_dict()
+            for configured in all_cases
+            if configured.key in skipped_keys
+        ]
+        manifest["skipped_cases"] = len(skipped_keys)
+        if reconstructed_events:
+            events = manifest.setdefault("early_stop_events", [])
+            if not isinstance(events, list):
+                raise ConfigError("manifest 的 early_stop_events 必须是列表")
+            events.extend(reconstructed_events)
+            atomic_write_json(paths.manifest_path, manifest)
+            LOGGER.warning(
+                "从已落盘 CSV 重建 %s 次延迟提前停止决策，共跳过 %s 个组合",
+                len(reconstructed_events),
+                len(skipped_keys),
+            )
         previous_failed = 0
         previous_start = str(manifest.get("start_time", iso_now()))
         if paths.status_path.is_file():
@@ -583,7 +780,8 @@ class Orchestrator:
                 stage="validating",
                 completed_cases=len(writer.completed_keys),
                 failed_cases=previous_failed,
-                total_cases=len(self.config.cases()),
+                skipped_cases=len(skipped_keys),
+                total_cases=len(all_cases),
                 start_time=previous_start,
                 message="配置和运行环境检查通过",
             ),
@@ -592,31 +790,35 @@ class Orchestrator:
         atomic_write_json(paths.manifest_path, manifest)
 
         pending_cases = [
-            case for case in self.config.cases() if not writer.is_completed(case)
+            case
+            for case in all_cases
+            if not writer.is_completed(case) and case.key not in skipped_keys
         ]
         if not pending_cases:
             status.update(
                 stage="completed",
                 current_case=None,
-                message="所有测试组合已存在，恢复任务无需重复执行",
+                message="所有测试组合已完成或已按延迟阈值跳过，无需重复执行",
             )
             manifest.update(
                 {
                     "end_time": iso_now(),
                     "successful_cases": len(writer.completed_keys),
                     "failed_cases": previous_failed,
+                    "skipped_cases": len(skipped_keys),
                     "final_status": "completed",
                     "error": "",
                 }
             )
             atomic_write_json(paths.manifest_path, manifest)
             return ModelRunResult(
-                model.display_name,
-                paths.run_id,
-                "completed",
-                paths.csv_path,
-                len(writer.completed_keys),
-                previous_failed,
+                model=model.display_name,
+                run_id=paths.run_id,
+                final_status="completed",
+                csv_path=paths.csv_path,
+                completed_cases=len(writer.completed_keys),
+                failed_cases=previous_failed,
+                skipped_cases=len(skipped_keys),
             )
 
         process_manager = ProcessManager(paths.pid_path)
@@ -668,7 +870,9 @@ class Orchestrator:
             except InterruptedError as exc:
                 raise RunCancelled(str(exc)) from exc
 
-            for case in pending_cases:
+            for case_index, case in enumerate(pending_cases):
+                if case.key in skipped_keys:
+                    continue
                 if self.cancel_event.is_set():
                     raise RunCancelled("任务在 benchmark 期间被取消")
                 status.update(
@@ -676,7 +880,7 @@ class Orchestrator:
                     current_case=case.to_dict(),
                     message="执行测试组合",
                 )
-                succeeded = self._run_benchmark_case(
+                metrics = self._run_benchmark_case(
                     model=model,
                     case=case,
                     paths=paths,
@@ -686,13 +890,64 @@ class Orchestrator:
                     writer=writer,
                     status=status,
                 )
-                if not succeeded and self.config.fail_fast:
+                if metrics is None and self.config.fail_fast:
                     LOGGER.error("FAIL_FAST=true，停止当前模型后续组合")
                     break
+                if metrics is None:
+                    continue
+
+                evaluation = evaluate_latency_early_stop(
+                    self.config.latency_early_stop,
+                    metrics,
+                )
+                if not evaluation.triggered:
+                    continue
+
+                remaining_in_round = [
+                    candidate
+                    for candidate in pending_cases[case_index + 1 :]
+                    if candidate.round_key == case.round_key
+                    and candidate.key not in skipped_keys
+                    and not writer.is_completed(candidate)
+                ]
+                if not remaining_in_round:
+                    LOGGER.info(
+                        "延迟阈值在当前轮次最后一个组合达到，无后续并发需要跳过: %s",
+                        _early_stop_summary(evaluation),
+                    )
+                    continue
+                skipped_keys.update(candidate.key for candidate in remaining_in_round)
+                event = _early_stop_event(
+                    case,
+                    evaluation,
+                    remaining_in_round,
+                )
+                events = manifest.setdefault("early_stop_events", [])
+                if not isinstance(events, list):
+                    raise ConfigError("manifest 的 early_stop_events 必须是列表")
+                events.append(event)
+                manifest["early_stop_skipped_cases"] = [
+                    configured.to_dict()
+                    for configured in all_cases
+                    if configured.key in skipped_keys
+                ]
+                manifest["skipped_cases"] = len(skipped_keys)
+                atomic_write_json(paths.manifest_path, manifest)
+                status.increment_skipped(len(remaining_in_round))
+                message = (
+                    "延迟阈值触发，停止当前并发轮次: "
+                    f"{_early_stop_summary(evaluation)}；"
+                    f"跳过后续 {len(remaining_in_round)} 个组合，进入下一轮"
+                )
+                LOGGER.warning(message)
+                status.update(message=message)
 
             outcome = (
                 "completed"
-                if status.status.completed_cases == status.status.total_cases
+                if (
+                    status.status.completed_cases + status.status.skipped_cases
+                    == status.status.total_cases
+                )
                 else "completed_with_failures"
             )
             final_stage = "completed"
@@ -723,6 +978,10 @@ class Orchestrator:
                 "cancelled": "任务被用户取消并已清理服务",
                 "failed": "任务失败并已执行清理",
             }[outcome]
+            if outcome == "completed" and status.status.skipped_cases:
+                final_message += (
+                    f"，延迟阈值提前停止共跳过 {status.status.skipped_cases} 个组合"
+                )
             status.update(
                 stage=final_stage,
                 current_case=None,
@@ -735,6 +994,7 @@ class Orchestrator:
                     "end_time": iso_now(),
                     "successful_cases": status.status.completed_cases,
                     "failed_cases": status.status.failed_cases,
+                    "skipped_cases": status.status.skipped_cases,
                     "final_status": outcome,
                     "error": error_message,
                     "actual_port": port,
@@ -749,6 +1009,7 @@ class Orchestrator:
             csv_path=paths.csv_path,
             completed_cases=status.status.completed_cases,
             failed_cases=status.status.failed_cases,
+            skipped_cases=status.status.skipped_cases,
             error=error_message,
         )
 
@@ -819,11 +1080,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 results.append(result)
                 LOGGER.info(
-                    "模型 %s: status=%s, success=%s, failed=%s, csv=%s",
+                    "模型 %s: status=%s, success=%s, failed=%s, skipped=%s, csv=%s",
                     result.model,
                     result.final_status,
                     result.completed_cases,
                     result.failed_cases,
+                    result.skipped_cases,
                     result.csv_path,
                 )
                 if result.final_status in {"failed", "cancelled"} and config.fail_fast:

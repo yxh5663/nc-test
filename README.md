@@ -359,6 +359,59 @@ NUM_PROMPTS_MULTIPLIER="5"
 
 第二种模式使用 `num_prompts = max_concurrency * NUM_PROMPTS_MULTIPLIER`。每个 `(input, output, request_rate, max_concurrency, num_prompts)` 组合唯一，重复矩阵会在启动前失败。默认配置为 6 组 IO × 1 个 request rate × 8 个并发，共 48 组，复现原 `run_client.sh` 行为。
 
+### 按 mean 延迟阈值提前结束当前并发轮次
+
+`config.sh` 中的完整默认配置如下；默认关闭，但保留 TTFT、TPOT、ITL 三项 AND 判断及其阈值，便于随时开启：
+
+```bash
+EARLY_STOP_ENABLED="false"
+EARLY_STOP_OPERATOR="and"
+EARLY_STOP_METRICS="ttft,tpot,itl"
+EARLY_STOP_MEAN_TTFT_MS="5000"
+EARLY_STOP_MEAN_TPOT_MS="50"
+EARLY_STOP_MEAN_ITL_MS="20"
+```
+
+需要启用时只需修改：
+
+```bash
+EARLY_STOP_ENABLED="true"
+```
+
+所有阈值单位都是毫秒，`5000ms` 即5秒；判断采用严格大于，因此值恰好等于阈值不会触发。上例等价于：
+
+```text
+mean TTFT > 5000ms
+AND mean TPOT > 50ms
+AND mean ITL > 20ms
+```
+
+改成任意一项超过即触发，并且只使用 TTFT 和 TPOT：
+
+```bash
+EARLY_STOP_OPERATOR="or"
+EARLY_STOP_METRICS="ttft,tpot"
+```
+
+只使用 ITL：
+
+```bash
+EARLY_STOP_OPERATOR="and"
+EARLY_STOP_METRICS="itl"
+EARLY_STOP_MEAN_ITL_MS="20"
+```
+
+`EARLY_STOP_METRICS` 只允许 `ttft`、`tpot`、`itl`，可以用逗号或空格分隔，不能包含重复指标；启用时至少选择一项。`EARLY_STOP_OPERATOR` 只允许 `and` 或 `or`。启用时，每个所选指标对应的阈值都必须填写为有限正数（大于0，不能使用 `0`、负数、`nan` 或 `inf`）；未选择的指标阈值可以留空，但任何已经填写的阈值同样必须是有限正数。
+
+这里的“一轮”是同一个 `(input, output, request_rate)` 下，按照 `MAX_CONCURRENCIES` 书写顺序执行的一组并发测试。某个成功组合触发规则后：
+
+1. 当前触发组合仍正常写入 CSV。
+2. 该轮后续并发组合记为 `skipped_cases`，不会执行。
+3. 程序继续下一个 request rate 或 IO 组合，不会停止模型服务或整个程序。
+4. benchmark 失败或指标解析失败不会触发延迟规则，仍由 `FAIL_FAST` 决定是否停止。
+
+每次实际触发并跳过了后续组合时，mean 值、阈值、AND/OR 结果和被跳过组合会立即写入 manifest 的 `early_stop_events`；如果阈值只在该轮最后一档并发达到，因为已经没有后续组合，所以仅写日志、不创建跳过事件。状态文件和最终 manifest 会记录 `skipped_cases`；这些是预期跳过而不是失败。断点恢复会使用 CSV 中已完成组合的 mean 指标重新核验跳过依据，修改提前停止规则则会因为兼容性哈希变化而拒绝混用旧任务。
+
 `IGNORE_EOS=false` 表示允许模型因 EOS 提前结束。SGLang adapter 会传 `--disable-ignore-eos`；vLLM adapter 在此情况下不传 `--ignore-eos`。两套框架最终语义一致。
 
 `DATASET_NAME="random-ids"` 在 vLLM 中自动映射为 `random`。当前配置的 `RANDOM_RANGE_RATIO=1` 在 SGLang 表示固定目标长度，vLLM adapter 会转换成当前 vLLM 相同语义的 `0`，所以 IO 矩阵保持一致。vLLM benchmark 使用官方 `vllm bench serve`，并显式请求 P95/P99 的 TTFT、TPOT 和 ITL。[vLLM bench serve 参数参考](https://docs.vllm.ai/en/latest/cli/bench/serve/)。

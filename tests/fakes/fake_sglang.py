@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -172,6 +173,11 @@ def benchmark_parser() -> argparse.ArgumentParser:
 
 def benchmark(argv: Sequence[str], *, vllm_schema: bool = False) -> int:
     args = benchmark_parser().parse_args(argv)
+
+    def env_metric(name: str, default: float) -> float:
+        value = os.environ.get(name, "").strip()
+        return float(value) if value else default
+
     metrics = {
         "peak_concurrent_requests": float(args.max_concurrency),
         "benchmark_duration": 1.25,
@@ -179,13 +185,13 @@ def benchmark(argv: Sequence[str], *, vllm_schema: bool = False) -> int:
         "output_token_throughput": 40.0,
         "total_token_throughput": 168.0,
         "peak_output_token_throughput": 44.0,
-        "mean_ttft_ms": 12.5,
+        "mean_ttft_ms": env_metric("NC_FAKE_MEAN_TTFT_MS", 12.5),
         "p95_ttft_ms": 15.0,
         "p99_ttft_ms": 17.0,
-        "mean_tpot_ms": 4.0,
+        "mean_tpot_ms": env_metric("NC_FAKE_MEAN_TPOT_MS", 4.0),
         "p95_tpot_ms": 5.0,
         "p99_tpot_ms": 6.0,
-        "mean_itl_ms": 3.5,
+        "mean_itl_ms": env_metric("NC_FAKE_MEAN_ITL_MS", 3.5),
         "p95_itl_ms": 4.5,
         "p99_itl_ms": 5.5,
     }

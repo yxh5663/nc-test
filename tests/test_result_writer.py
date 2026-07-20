@@ -48,6 +48,12 @@ class ResultWriterTests(unittest.TestCase):
             )
             resumed = ResultWriter(csv_path, root / "failures.jsonl")
             self.assertTrue(resumed.is_completed(CASE))
+            resumed_metrics = resumed.completed_metrics(CASE)
+            self.assertIsNotNone(resumed_metrics)
+            assert resumed_metrics is not None
+            self.assertEqual(resumed_metrics.mean_ttft_ms, 5)
+            self.assertEqual(resumed_metrics.mean_tpot_ms, 6)
+            self.assertEqual(resumed_metrics.mean_itl_ms, 7)
             with csv_path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle))
         self.assertEqual(tuple(rows[0]), CSV_FIELDS)
@@ -62,6 +68,74 @@ class ResultWriterTests(unittest.TestCase):
             writer.append_success(MODEL, CASE, metrics)
             with self.assertRaises(ValueError):
                 writer.append_success(MODEL, CASE, metrics)
+
+    def test_blank_mean_metrics_are_restored_as_none(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "result.csv"
+            writer = ResultWriter(csv_path, root / "failures.jsonl")
+            writer.append_success(MODEL, CASE, BenchmarkMetrics())
+
+            resumed = ResultWriter(csv_path, root / "failures.jsonl")
+            restored = resumed.completed_metrics(CASE)
+
+        self.assertIsNotNone(restored)
+        assert restored is not None
+        self.assertIsNone(restored.mean_ttft_ms)
+        self.assertIsNone(restored.mean_tpot_ms)
+        self.assertIsNone(restored.mean_itl_ms)
+
+    def test_invalid_persisted_mean_metric_is_rejected(self) -> None:
+        invalid_values = ("invalid", "-1", "nan", "inf")
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    csv_path = root / "result.csv"
+                    writer = ResultWriter(csv_path, root / "failures.jsonl")
+                    writer.append_success(
+                        MODEL,
+                        CASE,
+                        BenchmarkMetrics(
+                            mean_ttft_ms=1,
+                            mean_tpot_ms=2,
+                            mean_itl_ms=3,
+                        ),
+                    )
+                    with csv_path.open(
+                        "r", encoding="utf-8", newline=""
+                    ) as handle:
+                        rows = list(csv.reader(handle))
+                    rows[1][CSV_FIELDS.index("mean_ttft_ms")] = value
+                    with csv_path.open(
+                        "w", encoding="utf-8", newline=""
+                    ) as handle:
+                        csv.writer(handle).writerows(rows)
+
+                    with self.assertRaisesRegex(ValueError, "2"):
+                        ResultWriter(csv_path, root / "failures.jsonl")
+
+    def test_short_persisted_row_reports_value_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "result.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(CSV_FIELDS)
+                writer.writerow(
+                    (
+                        MODEL.display_name,
+                        MODEL.parallel_mode,
+                        CASE.input_len,
+                        CASE.output_len,
+                        CASE.request_rate,
+                        CASE.max_concurrency,
+                        CASE.num_prompts,
+                    )
+                )
+
+            with self.assertRaisesRegex(ValueError, "2"):
+                ResultWriter(csv_path, root / "failures.jsonl")
 
 
 if __name__ == "__main__":

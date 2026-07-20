@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import threading
 from pathlib import Path
@@ -46,12 +47,27 @@ def _display_number(value: float | None) -> str | float:
     return value
 
 
+def _optional_float(value: str | None) -> float | None:
+    if value is None:
+        raise ValueError("missing metric value")
+    stripped = value.strip()
+    if not stripped:
+        return None
+    parsed = float(stripped)
+    if not math.isfinite(parsed) or parsed < 0:
+        raise ValueError(f"invalid metric value: {value!r}")
+    return parsed
+
+
 class ResultWriter:
     def __init__(self, csv_path: Path, failures_path: Path) -> None:
         self.csv_path = csv_path
         self.failures_path = failures_path
         self._lock = threading.Lock()
         self._completed: set[tuple[int, int, str, int, int]] = set()
+        self._completed_metrics: dict[
+            tuple[int, int, str, int, int], BenchmarkMetrics
+        ] = {}
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
         self.failures_path.parent.mkdir(parents=True, exist_ok=True)
         if self.csv_path.exists() and self.csv_path.stat().st_size:
@@ -85,6 +101,16 @@ class ResultWriter:
                 if key in completed:
                     raise ValueError(f"CSV 存在重复测试组合: {key}")
                 completed.add(key)
+                try:
+                    self._completed_metrics[key] = BenchmarkMetrics(
+                        mean_ttft_ms=_optional_float(row["mean_ttft_ms"]),
+                        mean_tpot_ms=_optional_float(row["mean_tpot_ms"]),
+                        mean_itl_ms=_optional_float(row["mean_itl_ms"]),
+                    )
+                except (KeyError, ValueError) as exc:
+                    raise ValueError(
+                        f"CSV 第 {line_number} 行延迟指标无效: {self.csv_path}"
+                    ) from exc
         return completed
 
     @property
@@ -93,6 +119,9 @@ class ResultWriter:
 
     def is_completed(self, case: BenchmarkCase) -> bool:
         return case.key in self._completed
+
+    def completed_metrics(self, case: BenchmarkCase) -> BenchmarkMetrics | None:
+        return self._completed_metrics.get(case.key)
 
     def append_success(
         self,
@@ -132,6 +161,7 @@ class ResultWriter:
                 handle.flush()
                 os.fsync(handle.fileno())
             self._completed.add(case.key)
+            self._completed_metrics[case.key] = metrics
 
     def append_failure(self, payload: Mapping[str, Any]) -> None:
         record = dict(payload)

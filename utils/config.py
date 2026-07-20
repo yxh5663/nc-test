@@ -40,6 +40,16 @@ class BenchmarkCase:
             self.num_prompts,
         )
 
+    @property
+    def round_key(self) -> tuple[int, int, str]:
+        """Group the concurrency sweep for one IO pair and request rate."""
+
+        return (
+            self.input_len,
+            self.output_len,
+            normalize_request_rate(self.request_rate),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "input": self.input_len,
@@ -47,6 +57,35 @@ class BenchmarkCase:
             "request_rate": self.request_rate,
             "max_concurrency": self.max_concurrency,
             "num_prompts": self.num_prompts,
+        }
+
+
+@dataclass(frozen=True)
+class LatencyEarlyStopConfig:
+    """Mean-latency thresholds used to prune a concurrency sweep."""
+
+    enabled: bool
+    operator: str
+    metrics: tuple[str, ...]
+    mean_ttft_ms: float | None
+    mean_tpot_ms: float | None
+    mean_itl_ms: float | None
+
+    def threshold_for(self, metric: str) -> float | None:
+        return {
+            "ttft": self.mean_ttft_ms,
+            "tpot": self.mean_tpot_ms,
+            "itl": self.mean_itl_ms,
+        }.get(metric)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "operator": self.operator,
+            "metrics": list(self.metrics),
+            "mean_ttft_ms": self.mean_ttft_ms,
+            "mean_tpot_ms": self.mean_tpot_ms,
+            "mean_itl_ms": self.mean_itl_ms,
         }
 
 
@@ -132,6 +171,7 @@ class AppConfig:
     num_prompts_mode: str
     num_prompts_fixed: int
     num_prompts_multiplier: int
+    latency_early_stop: LatencyEarlyStopConfig
     fail_fast: bool
     resume: bool
     sglang_server_command: tuple[str, ...]
@@ -245,6 +285,7 @@ class AppConfig:
             "ignore_eos": self.ignore_eos,
             "seed": self.seed,
             "cases": [case.to_dict() for case in self.cases()],
+            "latency_early_stop": self.latency_early_stop.to_dict(),
         }
 
     def compatibility_hash(self, model: ModelConfig) -> str:
@@ -335,6 +376,12 @@ def _as_float(value: str, name: str, *, minimum: float = 0.0) -> float:
     if not math.isfinite(parsed) or parsed <= minimum:
         raise ConfigError(f"{name} 必须 > {minimum}，当前为 {value!r}")
     return parsed
+
+
+def _as_optional_positive_float(value: str, name: str) -> float | None:
+    if not value.strip():
+        return None
+    return _as_float(value, name)
 
 
 def _required(values: Mapping[str, str], name: str) -> str:
@@ -522,6 +569,70 @@ def load_config(path: str | Path) -> AppConfig:
     if not concurrencies:
         raise ConfigError("MAX_CONCURRENCIES 不能为空")
 
+    early_stop_enabled = _as_bool(
+        scalars.get("EARLY_STOP_ENABLED", "false"), "EARLY_STOP_ENABLED"
+    )
+    early_stop_operator = scalars.get("EARLY_STOP_OPERATOR", "and").strip().lower()
+    if early_stop_operator not in {"and", "or"}:
+        raise ConfigError("EARLY_STOP_OPERATOR 只能是 and 或 or")
+    raw_early_stop_metrics = tuple(
+        item
+        for item in re.split(
+            r"[,\s]+", scalars.get("EARLY_STOP_METRICS", "ttft,tpot,itl").lower()
+        )
+        if item
+    )
+    if len(raw_early_stop_metrics) != len(set(raw_early_stop_metrics)):
+        raise ConfigError("EARLY_STOP_METRICS 不能包含重复指标")
+    supported_early_stop_metrics = ("ttft", "tpot", "itl")
+    unknown_early_stop_metrics = sorted(
+        set(raw_early_stop_metrics) - set(supported_early_stop_metrics)
+    )
+    if unknown_early_stop_metrics:
+        raise ConfigError(
+            "EARLY_STOP_METRICS 包含不支持的指标: "
+            + ", ".join(unknown_early_stop_metrics)
+        )
+    early_stop_metrics = tuple(
+        metric
+        for metric in supported_early_stop_metrics
+        if metric in raw_early_stop_metrics
+    )
+    if early_stop_enabled and not early_stop_metrics:
+        raise ConfigError("EARLY_STOP_ENABLED=true 时 EARLY_STOP_METRICS 不能为空")
+    early_stop_thresholds = {
+        "ttft": _as_optional_positive_float(
+            scalars.get("EARLY_STOP_MEAN_TTFT_MS", "5000"),
+            "EARLY_STOP_MEAN_TTFT_MS",
+        ),
+        "tpot": _as_optional_positive_float(
+            scalars.get("EARLY_STOP_MEAN_TPOT_MS", "50"),
+            "EARLY_STOP_MEAN_TPOT_MS",
+        ),
+        "itl": _as_optional_positive_float(
+            scalars.get("EARLY_STOP_MEAN_ITL_MS", "20"),
+            "EARLY_STOP_MEAN_ITL_MS",
+        ),
+    }
+    missing_early_stop_thresholds = [
+        metric
+        for metric in early_stop_metrics
+        if early_stop_thresholds[metric] is None
+    ]
+    if early_stop_enabled and missing_early_stop_thresholds:
+        raise ConfigError(
+            "启用提前停止时，所选指标必须配置正数阈值: "
+            + ", ".join(missing_early_stop_thresholds)
+        )
+    latency_early_stop = LatencyEarlyStopConfig(
+        enabled=early_stop_enabled,
+        operator=early_stop_operator,
+        metrics=early_stop_metrics,
+        mean_ttft_ms=early_stop_thresholds["ttft"],
+        mean_tpot_ms=early_stop_thresholds["tpot"],
+        mean_itl_ms=early_stop_thresholds["itl"],
+    )
+
     artifact_value = scalars.get("ARTIFACT_ROOT", ".") or "."
     artifact_root = Path(artifact_value).expanduser()
     if not artifact_root.is_absolute():
@@ -693,6 +804,7 @@ def load_config(path: str | Path) -> AppConfig:
                 "NUM_PROMPTS_MULTIPLIER",
             )
         ),
+        latency_early_stop=latency_early_stop,
         fail_fast=_as_bool(scalars.get("FAIL_FAST", "false"), "FAIL_FAST"),
         resume=_as_bool(scalars.get("RESUME", "false"), "RESUME"),
         sglang_server_command=sglang_server_command,

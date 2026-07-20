@@ -55,6 +55,7 @@ class RunStatus:
     current_case: dict[str, Any] | None = None
     completed_cases: int = 0
     failed_cases: int = 0
+    skipped_cases: int = 0
     total_cases: int = 0
     server_pid: int = 0
     server_pgid: int = 0
@@ -100,3 +101,8 @@ class StatusStore:
 
     def increment_failed(self) -> None:
         self.update(failed_cases=self.status.failed_cases + 1)
+
+    def increment_skipped(self, count: int = 1) -> None:
+        if count < 0:
+            raise ValueError("skipped count must be non-negative")
+        self.update(skipped_cases=self.status.skipped_cases + count)
