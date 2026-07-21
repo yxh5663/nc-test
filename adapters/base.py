@@ -109,7 +109,9 @@ def command_text(command: Sequence[str]) -> str:
 
 
 def option_names(arguments: Sequence[str]) -> frozenset[str]:
-    return frozenset(item for item in arguments if item.startswith("--"))
+    return frozenset(
+        item.split("=", 1)[0] for item in arguments if item.startswith("--")
+    )
 
 
 def validate_extra_arguments(

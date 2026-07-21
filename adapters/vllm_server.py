@@ -103,13 +103,17 @@ class VLLMServerAdapter(SGLangServerAdapter):
             command, ("--host",), self.config.server_host, description="host"
         )
         self._add_option(command, ("--port",), self.port, description="port")
-        self._add_option(
-            command,
-            ("--gpu-memory-utilization",),
-            self.config.gpu_memory_fraction,
-            description="GPU memory utilization",
-        )
-        if self.config.max_model_len is not None:
+        if "--gpu-memory-utilization" not in extra_options:
+            self._add_option(
+                command,
+                ("--gpu-memory-utilization",),
+                self.config.gpu_memory_fraction,
+                description="GPU memory utilization",
+            )
+        if (
+            self.config.max_model_len is not None
+            and "--max-model-len" not in extra_options
+        ):
             self._add_option(
                 command,
                 ("--max-model-len",),
@@ -135,20 +139,20 @@ class VLLMServerAdapter(SGLangServerAdapter):
                 self.model.tool_call_parser,
                 description="tool call parser",
             )
-        if self.config.dtype:
+        if self.config.dtype and "--dtype" not in extra_options:
             self._add_option(command, ("--dtype",), self.config.dtype, description="dtype")
-        if self.config.quantization:
+        if self.config.quantization and "--quantization" not in extra_options:
             self._add_option(
                 command,
                 ("--quantization",),
                 self.config.quantization,
                 description="quantization",
             )
-        if self.config.trust_remote_code:
+        if self.config.trust_remote_code and "--trust-remote-code" not in extra_options:
             self._add_option(
                 command, ("--trust-remote-code",), description="trust remote code"
             )
-        if self.config.chat_template:
+        if self.config.chat_template and "--chat-template" not in extra_options:
             self._add_option(
                 command,
                 ("--chat-template",),

@@ -64,6 +64,21 @@ from utils.status import RunStatus, StatusStore, atomic_write_json, read_json
 
 LOGGER = logging.getLogger("orchestrator")
 
+_RUNTIME_COMPATIBILITY_FIELDS = (
+    "python_version",
+    "framework_version",
+    "pytorch_version",
+    "gpu_backend",
+    "accelerator_version",
+    "gpu_driver_version",
+)
+
+
+def _runtime_compatibility(environment: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only runtime identity that can materially change inference results."""
+
+    return {name: environment.get(name, "") for name in _RUNTIME_COMPATIBILITY_FIELDS}
+
 
 class RunCancelled(RuntimeError):
     """Raised after SIGINT/SIGTERM so scoped cleanup can finish."""
@@ -373,6 +388,8 @@ class Orchestrator:
         server_log: Path,
     ) -> dict[str, Any]:
         environment = collect_environment(self.config)
+        runtime = _runtime_compatibility(environment)
+        compatibility = self.config.compatibility_dict(model, runtime=runtime)
         return {
             "run_id": paths.run_id,
             "timestamp": paths.timestamp,
@@ -414,8 +431,10 @@ class Orchestrator:
             "skipped_cases": 0,
             "final_status": "starting",
             "error": "",
-            "compatibility": self.config.compatibility_dict(model),
-            "compatibility_hash": self.config.compatibility_hash(model),
+            "compatibility": compatibility,
+            "compatibility_hash": self.config.compatibility_hash(
+                model, runtime=runtime
+            ),
             "resume_count": 0,
         }
 
@@ -438,6 +457,15 @@ class Orchestrator:
         if not isinstance(expected, dict):
             raise ConfigError("历史 manifest 缺少 compatibility，不能安全恢复")
         expected = dict(expected)
+        if expected.get("schema_version") != 2:
+            raise ConfigError(
+                "历史 manifest 使用旧版 compatibility schema，无法确认实验参数和"
+                "运行时版本一致；请开始新任务，不要继续写入旧 CSV"
+            )
+        if not isinstance(expected.get("runtime"), Mapping):
+            raise ConfigError(
+                "历史 manifest 缺少运行时版本指纹，不能安全恢复；请开始新任务"
+            )
         if (
             "latency_early_stop" not in expected
             and not self.config.latency_early_stop.enabled
@@ -447,9 +475,12 @@ class Orchestrator:
             expected["latency_early_stop"] = (
                 self.config.latency_early_stop.to_dict()
             )
-        differences = diff_compatibility(
-            expected, self.config.compatibility_dict(model)
+        current_environment = collect_environment(self.config)
+        actual = self.config.compatibility_dict(
+            model,
+            runtime=_runtime_compatibility(current_environment),
         )
+        differences = diff_compatibility(expected, actual)
         if differences:
             preview = "\n".join(f"- {item}" for item in differences[:20])
             raise ConfigError("当前配置与历史任务不兼容，拒绝恢复:\n" + preview)

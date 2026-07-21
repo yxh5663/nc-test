@@ -136,6 +136,7 @@ class AppConfig:
     gpu_memory_fraction: float
     pytorch_alloc_conf: str
     extra_env_vars: tuple[tuple[str, str], ...]
+    runtime_id: str
     server_host: str
     client_host: str
     port: int
@@ -267,18 +268,97 @@ class AppConfig:
                 output[name] = value
         return output
 
-    def compatibility_dict(self, model: ModelConfig) -> dict[str, Any]:
-        return {
+    def effective_server_options(self, model: ModelConfig) -> dict[str, Any]:
+        """Return global server options that affect generated results.
+
+        Framework-specific model ``extra_args`` live in ``ModelConfig`` and are
+        already part of its compatibility payload.  This method captures the
+        remaining global options emitted by the selected server adapter so a
+        resumed run cannot mix results produced with different inference
+        semantics.
+        """
+
+        extra_options = {
+            argument.split("=", 1)[0]
+            for argument in model.extra_args
+            if argument.startswith("--")
+        }
+        options: dict[str, Any] = {}
+        memory_options = {"--gpu-memory-utilization"}
+        max_length_options = {"--max-model-len"}
+        if self.framework == "sglang":
+            memory_options.add("--mem-fraction-static")
+            max_length_options.add("--context-length")
+        if extra_options.isdisjoint(memory_options):
+            options["gpu_memory_fraction"] = self.gpu_memory_fraction
+        if extra_options.isdisjoint(max_length_options):
+            options["max_model_len"] = self.max_model_len
+        if "--dtype" not in extra_options:
+            options["dtype"] = self.dtype
+        if "--quantization" not in extra_options:
+            options["quantization"] = self.quantization
+        if "--trust-remote-code" not in extra_options:
+            options["trust_remote_code"] = self.trust_remote_code
+        if "--chat-template" not in extra_options:
+            options["chat_template"] = self.chat_template
+        if self.framework == "sglang":
+            if "--enable-symm-mem" not in extra_options:
+                options["enable_symm_mem"] = self.enable_symm_mem
+            if "--disable-radix-cache" not in extra_options:
+                options["disable_radix_cache"] = self.disable_radix_cache
+            if extra_options.isdisjoint(
+                {"--cuda-graph-max-bs", "--cuda-graph-max-bs-decode"}
+            ):
+                options["cuda_graph_max_bs"] = self.cuda_graph_max_bs
+            if self.enable_speculative:
+                speculative: dict[str, Any] = {}
+                speculative_options = (
+                    (
+                        "speculative_algorithm",
+                        "--speculative-algorithm",
+                        self.speculative_algorithm,
+                    ),
+                    (
+                        "speculative_num_steps",
+                        "--speculative-num-steps",
+                        self.speculative_num_steps,
+                    ),
+                    (
+                        "speculative_eagle_topk",
+                        "--speculative-eagle-topk",
+                        self.speculative_eagle_topk,
+                    ),
+                    (
+                        "speculative_num_draft_tokens",
+                        "--speculative-num-draft-tokens",
+                        self.speculative_num_draft_tokens,
+                    ),
+                )
+                for name, option, value in speculative_options:
+                    if option not in extra_options:
+                        speculative[name] = value
+                if speculative:
+                    options["speculative"] = speculative
+        return options
+
+    def compatibility_dict(
+        self,
+        model: ModelConfig,
+        *,
+        runtime: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": 2,
             "model": model.compatibility_dict(),
             "framework": self.framework,
             "gpu_backend": self.gpu_backend,
             "gpu_visible_devices": self.gpu_visible_devices,
-            "gpu_memory_fraction": self.gpu_memory_fraction,
             "environment": self.manifest_environment(),
-            "server_host": self.server_host,
-            "client_host": self.client_host,
-            "port": self.port,
-            "max_model_len": self.max_model_len,
+            "runtime_id": self.runtime_id,
+            "server_command": list(self.server_command),
+            "server_options": self.effective_server_options(model),
+            "warmup_requests": self.warmup_requests,
+            "benchmark_command": list(self.benchmark_command),
             "benchmark_backend": self.benchmark_backend,
             "dataset_name": self.dataset_name,
             "random_range_ratio": self.random_range_ratio,
@@ -287,10 +367,18 @@ class AppConfig:
             "cases": [case.to_dict() for case in self.cases()],
             "latency_early_stop": self.latency_early_stop.to_dict(),
         }
+        if runtime is not None:
+            payload["runtime"] = dict(runtime)
+        return payload
 
-    def compatibility_hash(self, model: ModelConfig) -> str:
+    def compatibility_hash(
+        self,
+        model: ModelConfig,
+        *,
+        runtime: Mapping[str, Any] | None = None,
+    ) -> str:
         payload = json.dumps(
-            self.compatibility_dict(model),
+            self.compatibility_dict(model, runtime=runtime),
             sort_keys=True,
             ensure_ascii=False,
             separators=(",", ":"),
@@ -703,6 +791,7 @@ def load_config(path: str | Path) -> AppConfig:
             "PYTORCH_ALLOC_CONF", "expandable_segments:True"
         ),
         extra_env_vars=extra_env_vars,
+        runtime_id=scalars.get("RUNTIME_ID", "").strip(),
         server_host=scalars.get("SERVER_HOST", "0.0.0.0").strip(),
         client_host=client_host,
         port=int(_as_int(scalars.get("PORT", "30003"), "PORT")),

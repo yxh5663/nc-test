@@ -11,6 +11,7 @@ from adapters.base import (
     BenchmarkCommand,
     CapabilityError,
     CliCapabilities,
+    option_names,
 )
 from utils.config import AppConfig, BenchmarkCase, ModelConfig
 
@@ -146,7 +147,9 @@ class VLLMBenchmarkAdapter(BenchmarkAdapter):
         self._add_option(command, ("--seed",), self.config.seed, description="seed")
         if self.config.ignore_eos:
             self._add_option(command, ("--ignore-eos",), description="ignore EOS")
-        if self.config.trust_remote_code:
+        if self.config.trust_remote_code or "--trust-remote-code" in option_names(
+            self.model.extra_args
+        ):
             self._add_option(
                 command, ("--trust-remote-code",), description="trust remote code"
             )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import csv
 import os
 import socket
@@ -12,10 +13,11 @@ from unittest.mock import patch
 
 from adapters.base import CliCapabilities
 from adapters.sglang_benchmark import SGLangBenchmarkAdapter
+from adapters.sglang_server import SGLangServerAdapter
 from adapters.vllm_benchmark import VLLMBenchmarkAdapter
 from adapters.vllm_server import VLLMServerAdapter
 from benchmark.result_writer import CSV_FIELDS
-from orchestrator import Orchestrator
+from orchestrator import Orchestrator, _runtime_compatibility
 from utils.config import ConfigError, load_config, select_models
 from utils.naming import ArtifactPaths, make_run_id
 from utils.status import atomic_write_json, read_json
@@ -214,6 +216,191 @@ class ConfigAndIntegrationTests(unittest.TestCase):
         self.assertNotEqual(tp4_paths.result_dir, tp8_paths.result_dir)
         self.assertNotEqual(tp4_paths.manifest_path, tp8_paths.manifest_path)
 
+    def test_config_driven_parameter_variants_build_distinct_commands(self) -> None:
+        config = load_config(
+            ROOT / "tests" / "config.parameter_cases.mock.sh"
+        )
+        baseline = select_models(
+            config, "Qwen3.5-27B-experiment-baseline"
+        )[0]
+        tuned = select_models(
+            config, "Qwen3.5-27B-experiment-tuned"
+        )[0]
+
+        self.assertEqual(baseline.model_path, tuned.model_path)
+        self.assertEqual(baseline.tokenizer_path, tuned.tokenizer_path)
+        self.assertEqual(baseline.served_model_name, tuned.served_model_name)
+        self.assertEqual(
+            (baseline.tp, baseline.pp, baseline.dp, baseline.ep),
+            (tuned.tp, tuned.pp, tuned.dp, tuned.ep),
+        )
+        self.assertEqual(
+            baseline.extra_args,
+            ("--mamba-scheduler-strategy", "extra_buffer"),
+        )
+        self.assertIn("--quantization", tuned.extra_args)
+        self.assertNotIn("--enable-symm-mem", tuned.extra_args)
+
+        baseline_command = SGLangServerAdapter(
+            config, baseline, config.port
+        ).build_command()
+        tuned_command = SGLangServerAdapter(
+            config, tuned, config.port
+        ).build_command()
+        self.assertEqual(baseline_command.count("--dtype"), 1)
+        self.assertEqual(
+            baseline_command[baseline_command.index("--dtype") + 1],
+            "float16",
+        )
+        self.assertEqual(tuned_command.count("--dtype"), 1)
+        self.assertEqual(
+            tuned_command[tuned_command.index("--dtype") + 1],
+            "bfloat16",
+        )
+        self.assertEqual(tuned_command.count("--quantization"), 1)
+        self.assertNotEqual(
+            config.compatibility_hash(baseline),
+            config.compatibility_hash(tuned),
+        )
+
+    def test_variant_aliases_override_global_server_options_once(self) -> None:
+        config = load_config(
+            ROOT / "tests" / "config.parameter_cases.mock.sh"
+        )
+        model = replace(
+            select_models(config, "Qwen3.5-27B-experiment-tuned")[0],
+            extra_args=(
+                "--dtype=bfloat16",
+                "--gpu-memory-utilization=0.6",
+                "--max-model-len",
+                "2048",
+                "--cuda-graph-max-bs-decode",
+                "16",
+            ),
+        )
+        configured = replace(
+            config,
+            dtype="float16",
+            gpu_memory_fraction=0.5,
+            max_model_len=4096,
+            cuda_graph_max_bs=24,
+        )
+
+        command = SGLangServerAdapter(
+            configured, model, configured.port
+        ).build_command()
+        self.assertEqual(
+            [part for part in command if part.startswith("--dtype")],
+            ["--dtype=bfloat16"],
+        )
+        self.assertNotIn("--mem-fraction-static", command)
+        self.assertEqual(command.count("--gpu-memory-utilization=0.6"), 1)
+        self.assertNotIn("--context-length", command)
+        self.assertEqual(command.count("--max-model-len"), 1)
+        self.assertNotIn("--cuda-graph-max-bs", command)
+        self.assertEqual(command.count("--cuda-graph-max-bs-decode"), 1)
+
+        changed_fallbacks = replace(
+            configured,
+            dtype="float32",
+            gpu_memory_fraction=0.9,
+            max_model_len=8192,
+            cuda_graph_max_bs=64,
+        )
+        self.assertEqual(
+            configured.compatibility_hash(model),
+            changed_fallbacks.compatibility_hash(model),
+        )
+
+    def test_vllm_variant_preserves_json_and_trusts_remote_code(self) -> None:
+        config = load_config(
+            ROOT / "tests" / "config.parameter_cases.vllm.mock.sh"
+        )
+        model = select_models(config, "Qwen3.5-27B-vllm-speculative")[0]
+        expected_json = '{"method":"ngram","num_speculative_tokens":4}'
+        self.assertEqual(
+            model.extra_args,
+            (
+                "--dtype=auto",
+                "--trust-remote-code",
+                "--speculative-config",
+                expected_json,
+            ),
+        )
+
+        server = VLLMServerAdapter(config, model, config.port).build_command()
+        benchmark = VLLMBenchmarkAdapter(
+            config, model, config.port
+        ).build_command(config.cases()[0], Path("raw"), "result").command
+        self.assertEqual(
+            [part for part in server if part.startswith("--dtype")],
+            ["--dtype=auto"],
+        )
+        self.assertEqual(server.count("--trust-remote-code"), 1)
+        self.assertEqual(benchmark.count("--trust-remote-code"), 1)
+        self.assertIn(expected_json, server)
+
+        global_trust = replace(config, trust_remote_code=True)
+        self.assertEqual(
+            config.compatibility_hash(model),
+            global_trust.compatibility_hash(model),
+        )
+
+    def test_compatibility_hash_tracks_effective_experiment_semantics(self) -> None:
+        config = load_config(ROOT / "tests" / "config.mock.sh")
+        model = config.models[0]
+        original = config.compatibility_hash(model)
+        changed_configs = (
+            replace(config, runtime_id="image@sha256:changed"),
+            replace(config, warmup_requests=config.warmup_requests + 1),
+            replace(config, dtype="float16"),
+            replace(config, quantization="awq"),
+            replace(config, trust_remote_code=True),
+            replace(config, chat_template="template.jinja"),
+            replace(config, enable_symm_mem=True),
+            replace(config, disable_radix_cache=True),
+            replace(config, cuda_graph_max_bs=16),
+            replace(
+                config,
+                enable_speculative=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+            ),
+            replace(
+                config,
+                sglang_server_command=("different-sglang", "serve"),
+            ),
+            replace(
+                config,
+                sglang_benchmark_command=("different-sglang-benchmark",),
+            ),
+        )
+        for changed in changed_configs:
+            with self.subTest(changed=changed):
+                self.assertNotEqual(
+                    original,
+                    changed.compatibility_hash(model),
+                )
+
+        ignored_changes = (
+            replace(config, speculative_num_steps=99),
+            replace(config, vllm_server_command=("inactive-vllm", "serve")),
+            replace(config, vllm_benchmark_command=("inactive-vllm", "bench")),
+            replace(config, server_host="localhost"),
+            replace(config, client_host="localhost"),
+            replace(config, port=config.port + 1),
+            replace(config, request_timeout_s=config.request_timeout_s + 1),
+            replace(config, stream_output=not config.stream_output),
+            replace(config, fail_fast=not config.fail_fast),
+            replace(config, resume=not config.resume),
+        )
+        for changed in ignored_changes:
+            with self.subTest(ignored=changed):
+                self.assertEqual(
+                    original,
+                    changed.compatibility_hash(model),
+                )
+
     def test_rocm_environment_is_synchronized_and_cuda_state_is_removed(self) -> None:
         config = load_config(ROOT / "config.sh")
         rocm = replace(
@@ -239,6 +426,23 @@ class ConfigAndIntegrationTests(unittest.TestCase):
         self.assertEqual(
             environment["PYTORCH_HIP_ALLOC_CONF"], "expandable_segments:True"
         )
+
+    def test_runtime_compatibility_ignores_dynamic_gpu_status_lines(self) -> None:
+        stable = {
+            "python_version": "3.12.1",
+            "framework_version": "1.2.3",
+            "pytorch_version": "2.7.0",
+            "gpu_backend": "rocm",
+            "accelerator_version": "HIP 6.3",
+            "gpu_driver_version": "",
+        }
+        first = _runtime_compatibility(
+            {**stable, "gpu_models": ["GPU 0: 30C, 10% busy"]}
+        )
+        second = _runtime_compatibility(
+            {**stable, "gpu_models": ["GPU 0: 75C, 99% busy"]}
+        )
+        self.assertEqual(first, second)
 
     def test_vllm_commands_keep_the_same_benchmark_matrix(self) -> None:
         config = load_config(ROOT / "tests" / "config.vllm.mock.sh")
@@ -288,6 +492,24 @@ class ConfigAndIntegrationTests(unittest.TestCase):
                     Path(directory) / "manifests" / f"{result.run_id}.json"
                 )
                 legacy_manifest = read_json(manifest_path)
+                incompatible_manifest = copy.deepcopy(legacy_manifest)
+                incompatible_manifest["compatibility"]["runtime"][
+                    "framework_version"
+                ] = "different-runtime-version"
+                atomic_write_json(manifest_path, incompatible_manifest)
+                with self.assertRaisesRegex(
+                    ConfigError, "runtime.framework_version"
+                ):
+                    orchestrator._load_resume(result.run_id)
+
+                old_schema_manifest = copy.deepcopy(legacy_manifest)
+                old_schema_manifest["compatibility"].pop(
+                    "schema_version", None
+                )
+                atomic_write_json(manifest_path, old_schema_manifest)
+                with self.assertRaisesRegex(ConfigError, "旧版 compatibility schema"):
+                    orchestrator._load_resume(result.run_id)
+
                 legacy_manifest["compatibility"].pop(
                     "latency_early_stop", None
                 )

@@ -243,6 +243,93 @@ add_model_case \
 
 原来的 `add_model` 完全兼容；它等价于测试配置名和模型目录名相同的 `add_model_case`。不同模型以及同模型的多组配置都会按书写顺序严格串行执行。
 
+## 参数对比实验
+
+同一模型、同一并行配置只改变服务参数时，先声明一个基础 case，再用
+`add_model_variant` 创建实验组：
+
+```text
+add_model_variant 新配置名 基础配置名 完整SGLang-extra-args 完整vLLM-extra-args [展示名]
+```
+
+variant 会复制基础 case 的模型路径、tokenizer、served name、TP/PP/DP/EP
+以及 parser，但第三、第四个参数会**完整替换**基础 case 的 extra args，而不是
+追加。这使实验组既能增加参数，也能删除基础组中的参数。
+
+推荐先拆出所有实验组公用的参数：
+
+```bash
+SGLANG_COMMON_ARGS="--mamba-scheduler-strategy extra_buffer"
+
+add_model_case \
+    "Qwen3.5-27B-baseline" "Qwen3.5-27B" \
+    "4" "1" "1" "1" "qwen3" "qwen3_coder" \
+    "${SGLANG_COMMON_ARGS}" ""
+
+add_model_variant \
+    "Qwen3.5-27B-symm" "Qwen3.5-27B-baseline" \
+    "${SGLANG_COMMON_ARGS} --enable-symm-mem" ""
+
+add_model_variant \
+    "Qwen3.5-27B-no-radix-cg24" "Qwen3.5-27B-baseline" \
+    "${SGLANG_COMMON_ARGS} --disable-radix-cache --cuda-graph-max-bs 24" ""
+
+add_model_variant \
+    "Qwen3.5-27B-fp8" "Qwen3.5-27B-baseline" \
+    "${SGLANG_COMMON_ARGS} --dtype bfloat16 --quantization fp8" ""
+
+add_model_variant \
+    "Qwen3.5-27B-eagle" "Qwen3.5-27B-baseline" \
+    "${SGLANG_COMMON_ARGS} --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 8 --speculative-num-draft-tokens 16" ""
+```
+
+vLLM 的版本相关参数写入第四个参数，例如当前版本支持的
+`--speculative-config`。JSON 值继续按 shell 参数引用即可：
+
+```bash
+add_model_variant \
+    "Qwen3.5-27B-vllm-spec" "Qwen3.5-27B-baseline" \
+    "" \
+    "--dtype=auto --speculative-config '{\"method\":\"ngram\",\"num_speculative_tokens\":4}'"
+```
+
+空格写法（`--dtype bfloat16`）和等号写法（`--dtype=bfloat16`）都能识别。
+每个 variant 都是独立测试配置，拥有自己的日志、CSV、manifest、状态和
+resume 信息，并按声明顺序串行运行。
+
+用于逐 case 对比时，以下全局自动注入项应保持中性，实验值只写入 variant：
+
+```bash
+ENABLE_SPECULATIVE="false"
+ENABLE_SYMM_MEM="false"
+DISABLE_RADIX_CACHE="false"
+CUDA_GRAPH_MAX_BS=""
+DTYPE=""
+QUANTIZATION=""
+TRUST_REMOTE_CODE="false"
+CHAT_TEMPLATE=""
+```
+
+如果 extra args 已显式包含 dtype、量化、trust-remote-code、chat template、
+显存比例、最大上下文或 SGLang 的推测解码/CUDA Graph 参数，逐 case 参数优先，
+不会再重复注入对应全局值；vLLM 的 per-case `--trust-remote-code` 也会同步传给
+benchmark。每次增加实验组后先执行 `bash start.sh --dry-run`，核对每组最终
+命令，再使用 `--model` 单独试跑某一组或直接按顺序运行全部组。
+
+框架/PyTorch/驱动版本不是单个模型参数，建议通过不同 venv 或容器分别运行。
+当 `SGLANG_SERVER_COMMAND`、`SGLANG_BENCHMARK_COMMAND`、`VLLM_*_COMMAND`
+指向外部环境时，主控进程无法自动读取容器/外部 venv 内的软件版本，必须在
+`config.sh` 设置稳定的版本或镜像标识：
+
+```bash
+RUNTIME_ID="sglang-0.x-pytorch-2.x-image@sha256:..."
+```
+
+manifest 会同时记录自动探测的软件/GPU 信息和 `RUNTIME_ID`；兼容性检查使用
+稳定的软件、加速栈和可用驱动版本字段，不把 DCU/GPU 温度、利用率等动态 SMI
+输出用于 resume 判断。可探测版本、`RUNTIME_ID`、有效服务参数或当前框架命令
+发生变化时，旧任务会拒绝 resume，避免将不同实验条件的结果追加到同一 CSV。
+
 ## TP、PP、DP、EP 与模型选项
 
 ```bash
@@ -608,7 +695,9 @@ python3 orchestrator.py --resume <run_id>
 
 也可以设 `RESUME=true`，系统会查找指定模型最近的未完成任务；生产自动化更推荐显式 run_id。
 
-恢复时读取历史 manifest、状态、CSV 和配置快照，逐字段比较模型、路径、served name、TP/PP/DP/EP、GPU、服务参数、benchmark 参数及完整测试矩阵。存在实质差异会拒绝恢复并列出差异。通过后从 CSV 构建已完成 key 集合，跳过成功组合，从第一个未完成组合继续，且拒绝重复写入。如果 CSV 已包含全部组合，不启动服务，直接完成恢复。
+恢复时读取历史 manifest、状态、CSV 和配置快照，逐字段比较模型、路径、served name、TP/PP/DP/EP、GPU 选择、当前框架实际使用的 server/benchmark 命令、有效服务参数、预热次数、benchmark 参数、完整测试矩阵以及 Python/框架/PyTorch/加速栈/可用驱动版本指纹。存在实质差异会拒绝恢复并列出差异。旧版 manifest 没有完整兼容性 schema 或运行时指纹时也会安全拒绝，避免把不同实验条件写入旧 CSV。
+
+Host、Port、自动选端口、日志开关、超时和 `FAIL_FAST` 等生命周期控制项不决定已成功行的实验语义，因此允许调整后继续未完成组合。通过兼容性检查后，程序从 CSV 构建已完成 key 集合，跳过成功组合，从第一个未完成组合继续，且拒绝重复写入。如果 CSV 已包含全部组合，不启动服务，直接完成恢复。
 
 ## 常见故障
 

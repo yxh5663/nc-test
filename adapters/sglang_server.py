@@ -133,13 +133,18 @@ class SGLangServerAdapter(ServerAdapter):
         )
         self._add_option(command, ("--host",), self.config.server_host, description="host")
         self._add_option(command, ("--port",), self.port, description="port")
-        self._add_option(
-            command,
-            ("--mem-fraction-static", "--gpu-memory-utilization"),
-            self.config.gpu_memory_fraction,
-            description="GPU memory fraction",
-        )
-        if self.config.max_model_len is not None:
+        if extra_options.isdisjoint(
+            {"--mem-fraction-static", "--gpu-memory-utilization"}
+        ):
+            self._add_option(
+                command,
+                ("--mem-fraction-static", "--gpu-memory-utilization"),
+                self.config.gpu_memory_fraction,
+                description="GPU memory fraction",
+            )
+        if self.config.max_model_len is not None and extra_options.isdisjoint(
+            {"--context-length", "--max-model-len"}
+        ):
             self._add_option(
                 command,
                 ("--context-length", "--max-model-len"),
@@ -161,18 +166,19 @@ class SGLangServerAdapter(ServerAdapter):
                 description="tool call parser",
             )
         if self.config.enable_speculative:
-            self._add_option(
-                command,
-                ("--speculative-algorithm",),
-                self.config.speculative_algorithm,
-                description="speculative algorithm",
-            )
+            if "--speculative-algorithm" not in extra_options:
+                self._add_option(
+                    command,
+                    ("--speculative-algorithm",),
+                    self.config.speculative_algorithm,
+                    description="speculative algorithm",
+                )
             for candidates, value, description in (
                 (("--speculative-num-steps",), self.config.speculative_num_steps, "speculative steps"),
                 (("--speculative-eagle-topk",), self.config.speculative_eagle_topk, "speculative top-k"),
                 (("--speculative-num-draft-tokens",), self.config.speculative_num_draft_tokens, "draft tokens"),
             ):
-                if value is not None:
+                if value is not None and candidates[0] not in extra_options:
                     self._add_option(command, candidates, value, description=description)
         if self.config.enable_symm_mem and "--enable-symm-mem" not in extra_options:
             self._add_option(
@@ -184,7 +190,9 @@ class SGLangServerAdapter(ServerAdapter):
             )
         if (
             self.config.cuda_graph_max_bs is not None
-            and "--cuda-graph-max-bs" not in extra_options
+            and extra_options.isdisjoint(
+                {"--cuda-graph-max-bs", "--cuda-graph-max-bs-decode"}
+            )
         ):
             self._add_option(
                 command,
@@ -192,20 +200,20 @@ class SGLangServerAdapter(ServerAdapter):
                 self.config.cuda_graph_max_bs,
                 description="CUDA Graph max batch size",
             )
-        if self.config.dtype:
+        if self.config.dtype and "--dtype" not in extra_options:
             self._add_option(command, ("--dtype",), self.config.dtype, description="dtype")
-        if self.config.quantization:
+        if self.config.quantization and "--quantization" not in extra_options:
             self._add_option(
                 command,
                 ("--quantization",),
                 self.config.quantization,
                 description="quantization",
             )
-        if self.config.trust_remote_code:
+        if self.config.trust_remote_code and "--trust-remote-code" not in extra_options:
             self._add_option(
                 command, ("--trust-remote-code",), description="trust remote code"
             )
-        if self.config.chat_template:
+        if self.config.chat_template and "--chat-template" not in extra_options:
             self._add_option(
                 command,
                 ("--chat-template",),

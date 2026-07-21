@@ -84,17 +84,90 @@ add_model() {
     add_model_case "${model_name}" "${model_name}" "${@:2}"
 }
 
-# 每个模型只测一组参数时继续使用 add_model。
-add_model "Qwen3.5-35B-A3B" \
-            "4" "1" "1" "1" \
-            "qwen3" "qwen3_coder" \
-            "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" \
-            ""
-add_model "Qwen3.5-27B" \
-            "4" "1" "1" "1" \
-            "qwen3" "qwen3_coder" \
-            "--mamba-scheduler-strategy extra_buffer --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache" \
-            ""
+# 基于已经声明的测试配置创建参数实验变体。新变体复制模型路径、tokenizer、
+# served name、并行度和 parser，但完整替换两套框架的 extra args，便于在同一
+# 模型上真正增加或删除某个参数，而不是把参数继续追加到基准组。
+# 参数顺序：
+#   新测试配置名 基础测试配置名 完整SGLang参数 完整vLLM参数 [展示名]
+add_model_variant() {
+    if (( $# < 4 || $# > 5 )); then
+        printf 'add_model_variant 需要 4 个必填参数和 1 个可选展示名，当前收到 %s 个\n' "$#" >&2
+        return 2
+    fi
+
+    local key="$1"
+    local base_key="$2"
+    local base_exists="false"
+    local existing_key
+    for existing_key in "${MODELS[@]}"; do
+        if [[ "${existing_key}" == "${base_key}" ]]; then
+            base_exists="true"
+            break
+        fi
+    done
+    if [[ "${base_exists}" != "true" ]]; then
+        printf 'add_model_variant 的基础测试配置不存在：%s\n' "${base_key}" >&2
+        return 2
+    fi
+
+    local display_name="${5:-${key}}"
+    add_model_case \
+        "${key}" \
+        "${SERVED_MODEL_NAMES[${base_key}]}" \
+        "${MODEL_TP[${base_key}]}" \
+        "${MODEL_PP[${base_key}]}" \
+        "${MODEL_DP[${base_key}]}" \
+        "${MODEL_EP[${base_key}]}" \
+        "${MODEL_REASONING_PARSER[${base_key}]}" \
+        "${MODEL_TOOL_CALL_PARSER[${base_key}]}" \
+        "$3" "$4" \
+        "${MODEL_PATHS[${base_key}]}" \
+        "${TOKENIZER_PATHS[${base_key}]}" \
+        "${SERVED_MODEL_NAMES[${base_key}]}" \
+        "${display_name}"
+}
+
+# 每个模型只测一组参数时继续使用 add_model。把所有实验组都需要的参数放在
+# COMMON 中，把待比较参数放在每个 case/variant 自己的完整参数字符串中。
+SGLANG_COMMON_ARGS="--mamba-scheduler-strategy extra_buffer"
+SGLANG_CURRENT_ARGS="${SGLANG_COMMON_ARGS} --enable-symm-mem --cuda-graph-max-bs 24 --disable-radix-cache"
+
+# add_model "Qwen3.5-35B-A3B" \
+#             "4" "1" "1" "1" \
+#             "qwen3" "qwen3_coder" \
+#             "${SGLANG_CURRENT_ARGS}" \
+#             ""
+# add_model "Qwen3.5-27B" \
+#             "4" "1" "1" "1" \
+#             "qwen3" "qwen3_coder" \
+#             "${SGLANG_CURRENT_ARGS}" \
+#             ""
+
+add_model_case \
+    "Qwen3.5-27B-TP4" \
+    "Qwen3.5-27B" \
+    "4" "1" "1" "1" \
+    "qwen3" "qwen3_coder" \
+    "${SGLANG_CURRENT_ARGS}" \
+    ""
+
+# mtp
+add_model_case \
+    "Qwen3.5-27B-TP4-MTP" \
+    "Qwen3.5-27B" \
+    "4" "1" "1" "1" \
+    "qwen3" "qwen3_coder" \
+    "${SGLANG_CURRENT_ARGS} --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4" \
+    ""
+
+# 参数对比示例：取消注释后会复用 Qwen3.5-27B 的模型/并行配置并顺序运行。
+# 每个 variant 的第三、第四个参数都是该框架的“完整参数”，不是增量追加。
+# add_model_variant "Qwen3.5-27B-baseline" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS}" ""
+# add_model_variant "Qwen3.5-27B-symm" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --enable-symm-mem" ""
+# add_model_variant "Qwen3.5-27B-no-radix" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --disable-radix-cache" ""
+# add_model_variant "Qwen3.5-27B-cg24" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --cuda-graph-max-bs 24" ""
+# add_model_variant "Qwen3.5-27B-fp8" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --dtype bfloat16 --quantization fp8" ""
+# add_model_variant "Qwen3.5-27B-eagle" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 8 --speculative-num-draft-tokens 16" ""
 # 同一个模型测试多组参数时使用 add_model_case；第一列是唯一测试配置名，
 # 第二列才是 MODEL_ROOT 下的真实模型目录名。下面示例按需取消注释，并确保
 # GPU_VISIBLE_DEVICES 至少包含 8 张卡。
@@ -124,6 +197,11 @@ declare -A ENV_VARS=(
     # ["TOKENIZERS_PARALLELISM"]="false"
 )
 
+# 推理环境的稳定标识。直接使用当前 Python 环境中的框架时可留空，manifest
+# 会自动记录 Python/框架/PyTorch/驱动/GPU 信息；如果命令指向外部 venv、
+# 容器包装器或不同镜像，必须填写版本号或镜像 digest，才能可靠阻止错误 resume。
+RUNTIME_ID=""
+
 SERVER_HOST="0.0.0.0"
 CLIENT_HOST="127.0.0.1"
 PORT="8888"
@@ -144,9 +222,12 @@ SPECULATIVE_ALGORITHM=""
 SPECULATIVE_NUM_STEPS=""
 SPECULATIVE_EAGLE_TOPK=""
 SPECULATIVE_NUM_DRAFT_TOKENS=""
-ENABLE_SYMM_MEM="true"
-DISABLE_RADIX_CACHE="true"
-CUDA_GRAPH_MAX_BS="24"
+# 做逐 case 参数对比时，以下自动注入项建议保持中性，并在每个
+# MODEL_*_EXTRA_ARGS / add_model_variant 中显式写出。当前默认模型已在各自
+# SGLang extra args 中包含原有值，因此这里中性化不会改变实际启动命令。
+ENABLE_SYMM_MEM="false"
+DISABLE_RADIX_CACHE="false"
+CUDA_GRAPH_MAX_BS=""
 DTYPE=""
 QUANTIZATION=""
 TRUST_REMOTE_CODE="false"
