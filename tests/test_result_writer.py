@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import csv
+import shlex
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from benchmark.metrics import BenchmarkMetrics
@@ -25,6 +27,16 @@ MODEL = ModelConfig(
     extra_args=(),
 )
 CASE = BenchmarkCase(128, 32, "inf", 1, 2)
+MTP_ARGS = (
+    "--speculative-algorithm",
+    "NEXTN",
+    "--speculative-num-steps",
+    "3",
+    "--speculative-eagle-topk",
+    "1",
+    "--speculative-num-draft-tokens",
+    "4",
+)
 
 
 class ResultWriterTests(unittest.TestCase):
@@ -33,12 +45,16 @@ class ResultWriterTests(unittest.TestCase):
             root = Path(directory)
             csv_path = root / "result.csv"
             writer = ResultWriter(csv_path, root / "failures.jsonl")
+            model = replace(MODEL, extra_args=MTP_ARGS)
             writer.append_success(
-                MODEL,
+                model,
                 CASE,
                 BenchmarkMetrics(
                     duration_s=1,
                     rps=2,
+                    total_input_tokens=10,
+                    total_output_tokens=3,
+                    input_throughput_tok_s=1,
                     generate_throughput_tok_s=3,
                     total_throughput_tok_s=4,
                     mean_ttft_ms=5,
@@ -56,9 +72,53 @@ class ResultWriterTests(unittest.TestCase):
             self.assertEqual(resumed_metrics.mean_itl_ms, 7)
             with csv_path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle))
+            with csv_path.open(encoding="utf-8", newline="") as handle:
+                result = list(csv.DictReader(handle))[0]
         self.assertEqual(tuple(rows[0]), CSV_FIELDS)
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0][15], "p99_ttft_ms")
+        self.assertEqual(rows[0][-1], "server_extra_args")
+        self.assertEqual(result["total_input_tokens"], "10")
+        self.assertEqual(result["total_output_tokens"], "3")
+        self.assertEqual(result["input_throughput_tok_s"], "1")
+        self.assertEqual(result["gpu_count"], "8")
+        self.assertEqual(float(result["per_gpu_total_throughput_tok_s"]), 0.5)
+        self.assertEqual(float(result["per_gpu_output_throughput_tok_s"]), 0.375)
+        self.assertEqual(float(result["per_gpu_input_throughput_tok_s"]), 0.125)
+        self.assertEqual(float(result["per_gpu_qps"]), 0.25)
+        self.assertEqual(
+            result["server_extra_args"],
+            "--speculative-algorithm NEXTN --speculative-num-steps 3 "
+            "--speculative-eagle-topk 1 --speculative-num-draft-tokens 4",
+        )
+
+    def test_gpu_count_uses_physical_parallel_ranks(self) -> None:
+        tp2_pp2 = replace(MODEL, tp=2, pp=2, dp=1, ep=8)
+        regular_dp = replace(tp2_pp2, dp=2)
+        dp_attention = replace(
+            regular_dp,
+            extra_args=("--enable-dp-attention",),
+        )
+
+        self.assertEqual(tp2_pp2.gpu_count, 4)
+        self.assertEqual(regular_dp.gpu_count, 8)
+        self.assertEqual(dp_attention.gpu_count, 4)
+
+    def test_extra_args_preserve_json_and_spaces_through_csv(self) -> None:
+        extra_args = (
+            "--speculative-config",
+            '{"method":"ngram","label":"two words"}',
+        )
+        model = replace(MODEL, extra_args=extra_args)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            csv_path = root / "result.csv"
+            writer = ResultWriter(csv_path, root / "failures.jsonl")
+            writer.append_success(model, CASE, BenchmarkMetrics())
+            with csv_path.open(encoding="utf-8", newline="") as handle:
+                row = list(csv.DictReader(handle))[0]
+
+        self.assertEqual(shlex.split(row["server_extra_args"]), list(extra_args))
 
     def test_duplicate_combination_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

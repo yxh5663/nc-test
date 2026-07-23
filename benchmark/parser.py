@@ -39,6 +39,21 @@ _ALIASES: dict[str, tuple[str, ...]] = {
         "duration_s",
     ),
     "rps": ("request_throughput", "request_throughput_req_s", "rps"),
+    "total_input_tokens": (
+        "total_input_tokens",
+        "total_prompt_tokens",
+        "total_input",
+    ),
+    "total_output_tokens": (
+        "total_output_tokens",
+        "total_generated_tokens",
+        "total_output",
+    ),
+    "input_throughput_tok_s": (
+        "input_token_throughput",
+        "input_throughput",
+        "input_throughput_tok_s",
+    ),
     "generate_throughput_tok_s": (
         "output_token_throughput",
         "output_throughput",
@@ -69,6 +84,9 @@ _TEXT_LABELS: dict[str, tuple[str, ...]] = {
     "peak_concurrent_requests": ("Peak concurrent requests",),
     "duration_s": ("Benchmark duration",),
     "rps": ("Request throughput",),
+    "total_input_tokens": ("Total input tokens",),
+    "total_output_tokens": ("Total output tokens", "Total generated tokens"),
+    "input_throughput_tok_s": ("Input token throughput",),
     "generate_throughput_tok_s": ("Output token throughput",),
     "total_throughput_tok_s": ("Total token throughput",),
     "peak_output_token_throughput": ("Peak output token throughput",),
@@ -124,9 +142,9 @@ def _flatten_json(value: Any, output: dict[str, Any]) -> None:
 
 def _metrics_from_values(values: Mapping[str, Any]) -> BenchmarkMetrics:
     normalized = {_normalize_key(key): value for key, value in values.items()}
-    parsed: dict[str, float | None] = {}
+    parsed: dict[str, float | int | None] = {}
     for field_name, aliases in _ALIASES.items():
-        parsed[field_name] = next(
+        number = next(
             (
                 number
                 for alias in aliases
@@ -134,6 +152,25 @@ def _metrics_from_values(values: Mapping[str, Any]) -> BenchmarkMetrics:
             ),
             None,
         )
+        if field_name in {"total_input_tokens", "total_output_tokens"}:
+            number = (
+                int(number)
+                if number is not None and number.is_integer()
+                else None
+            )
+        parsed[field_name] = number
+    if parsed["input_throughput_tok_s"] is None:
+        total_input_tokens = parsed["total_input_tokens"]
+        duration_s = parsed["duration_s"]
+        if (
+            total_input_tokens is not None
+            and duration_s is not None
+            and duration_s > 0
+        ):
+            # Current vLLM structured output records the input-token total but
+            # not a separate input-throughput field.  Deriving it from the same
+            # benchmark duration preserves the framework's aggregate semantics.
+            parsed["input_throughput_tok_s"] = total_input_tokens / duration_s
     return BenchmarkMetrics(**parsed)
 
 
@@ -181,7 +218,7 @@ def parse_text(path: Path) -> ParseResult:
                 if number is not None:
                     values[field_name] = number
                     break
-    return _result(BenchmarkMetrics(**values), f"text:{path}")
+    return _result(_metrics_from_values(values), f"text:{path}")
 
 
 def parse_benchmark_result(

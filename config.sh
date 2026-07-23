@@ -160,14 +160,14 @@ add_model_case \
     "${SGLANG_CURRENT_ARGS} --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4" \
     ""
 
-# 参数对比示例：取消注释后会复用 Qwen3.5-27B 的模型/并行配置并顺序运行。
+# 参数对比示例：取消注释后会复用 Qwen3.5-27B-TP4 的模型/并行配置并顺序运行。
 # 每个 variant 的第三、第四个参数都是该框架的“完整参数”，不是增量追加。
-# add_model_variant "Qwen3.5-27B-baseline" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS}" ""
-# add_model_variant "Qwen3.5-27B-symm" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --enable-symm-mem" ""
-# add_model_variant "Qwen3.5-27B-no-radix" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --disable-radix-cache" ""
-# add_model_variant "Qwen3.5-27B-cg24" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --cuda-graph-max-bs 24" ""
-# add_model_variant "Qwen3.5-27B-fp8" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --dtype bfloat16 --quantization fp8" ""
-# add_model_variant "Qwen3.5-27B-eagle" "Qwen3.5-27B" "${SGLANG_COMMON_ARGS} --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 8 --speculative-num-draft-tokens 16" ""
+# add_model_variant "Qwen3.5-27B-baseline" "Qwen3.5-27B-TP4" "${SGLANG_COMMON_ARGS}" ""
+# add_model_variant "Qwen3.5-27B-symm" "Qwen3.5-27B-TP4" "${SGLANG_COMMON_ARGS} --enable-symm-mem" ""
+# add_model_variant "Qwen3.5-27B-no-radix" "Qwen3.5-27B-TP4" "${SGLANG_COMMON_ARGS} --disable-radix-cache" ""
+# add_model_variant "Qwen3.5-27B-cg24" "Qwen3.5-27B-TP4" "${SGLANG_COMMON_ARGS} --cuda-graph-max-bs 24" ""
+# add_model_variant "Qwen3.5-27B-fp8" "Qwen3.5-27B-TP4" "${SGLANG_COMMON_ARGS} --dtype bfloat16 --quantization fp8" ""
+# add_model_variant "Qwen3.5-27B-eagle" "Qwen3.5-27B-TP4" "${SGLANG_COMMON_ARGS} --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 8 --speculative-num-draft-tokens 16" ""
 # 同一个模型测试多组参数时使用 add_model_case；第一列是唯一测试配置名，
 # 第二列才是 MODEL_ROOT 下的真实模型目录名。下面示例按需取消注释，并确保
 # GPU_VISIBLE_DEVICES 至少包含 8 张卡。

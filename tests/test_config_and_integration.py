@@ -522,8 +522,25 @@ class ConfigAndIntegrationTests(unittest.TestCase):
             self.assertEqual(resumed.final_status, "completed")
             with result.csv_path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.reader(handle))
+            with result.csv_path.open(encoding="utf-8", newline="") as handle:
+                result_row = list(csv.DictReader(handle))[0]
             self.assertEqual(tuple(rows[0]), CSV_FIELDS)
             self.assertEqual(len(rows), 2, "resume 不应重复写入 CSV")
+            self.assertEqual(result_row["total_input_tokens"], "160")
+            self.assertEqual(result_row["total_output_tokens"], "50")
+            self.assertEqual(result_row["input_throughput_tok_s"], "128.0")
+            self.assertEqual(result_row["gpu_count"], "1")
+            self.assertEqual(
+                result_row["per_gpu_total_throughput_tok_s"], "168.0"
+            )
+            self.assertEqual(
+                result_row["per_gpu_output_throughput_tok_s"], "40.0"
+            )
+            self.assertEqual(
+                result_row["per_gpu_input_throughput_tok_s"], "128.0"
+            )
+            self.assertEqual(result_row["per_gpu_qps"], "1.6")
+            self.assertEqual(result_row["server_extra_args"], "")
             manifest_payload = read_json(paths.manifest_path)
             status_payload = read_json(paths.status_path)
             pid_payload = read_json(paths.pid_path)
@@ -531,6 +548,7 @@ class ConfigAndIntegrationTests(unittest.TestCase):
             self.assertEqual(status_payload["stage"], "completed")
             self.assertEqual(pid_payload["status"], "stopped")
             self.assertEqual(manifest_payload["resume_count"], 1)
+            self.assertEqual(manifest_payload["gpu_count"], 1)
             configured_env = manifest_payload["environment"][
                 "configured_environment"
             ]

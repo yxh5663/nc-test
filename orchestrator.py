@@ -35,6 +35,7 @@ from benchmark.runner import BenchmarkExecution, BenchmarkRunner
 from utils.config import (
     AppConfig,
     BenchmarkCase,
+    COMPATIBILITY_SCHEMA_VERSION,
     ConfigError,
     ModelConfig,
     diff_compatibility,
@@ -405,6 +406,7 @@ class Orchestrator:
             "pp": model.pp,
             "dp": model.dp,
             "ep": model.ep,
+            "gpu_count": model.gpu_count,
             "parallel_mode": model.parallel_mode,
             "gpu_memory_fraction": self.config.gpu_memory_fraction,
             "max_model_len": self.config.max_model_len,
@@ -457,7 +459,7 @@ class Orchestrator:
         if not isinstance(expected, dict):
             raise ConfigError("历史 manifest 缺少 compatibility，不能安全恢复")
         expected = dict(expected)
-        if expected.get("schema_version") != 2:
+        if expected.get("schema_version") != COMPATIBILITY_SCHEMA_VERSION:
             raise ConfigError(
                 "历史 manifest 使用旧版 compatibility schema，无法确认实验参数和"
                 "运行时版本一致；请开始新任务，不要继续写入旧 CSV"

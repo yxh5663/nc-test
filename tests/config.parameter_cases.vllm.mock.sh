@@ -10,7 +10,7 @@ FRAMEWORK="vllm"
 
 add_model_variant \
     "Qwen3.5-27B-vllm-speculative" \
-    "Qwen3.5-27B" \
+    "Qwen3.5-27B-TP4" \
     "" \
     "--dtype=auto --trust-remote-code --speculative-config '{\"method\":\"ngram\",\"num_speculative_tokens\":4}'" \
     "Qwen3.5-27B / vLLM speculative"

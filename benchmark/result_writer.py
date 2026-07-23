@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import os
+import shlex
 import threading
 from pathlib import Path
 from typing import Any, Mapping
@@ -38,6 +39,15 @@ CSV_FIELDS = (
     "mean_itl_ms",
     "p95_itl_ms",
     "p99_itl_ms",
+    "total_input_tokens",
+    "total_output_tokens",
+    "input_throughput_tok_s",
+    "gpu_count",
+    "per_gpu_total_throughput_tok_s",
+    "per_gpu_output_throughput_tok_s",
+    "per_gpu_input_throughput_tok_s",
+    "per_gpu_qps",
+    "server_extra_args",
 )
 
 
@@ -45,6 +55,22 @@ def _display_number(value: float | None) -> str | float:
     if value is None:
         return ""
     return value
+
+
+def _display_token_count(value: int | float | None) -> str | float | int:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _per_gpu(value: float | None, gpu_count: int) -> str | float:
+    if value is None:
+        return ""
+    if gpu_count < 1:
+        raise ValueError(f"GPU/DCU 数必须为正整数，当前为 {gpu_count}")
+    return value / gpu_count
 
 
 def _optional_float(value: str | None) -> float | None:
@@ -155,6 +181,15 @@ class ResultWriter:
                 _display_number(metrics.mean_itl_ms),
                 _display_number(metrics.p95_itl_ms),
                 _display_number(metrics.p99_itl_ms),
+                _display_token_count(metrics.total_input_tokens),
+                _display_token_count(metrics.total_output_tokens),
+                _display_number(metrics.input_throughput_tok_s),
+                model.gpu_count,
+                _per_gpu(metrics.total_throughput_tok_s, model.gpu_count),
+                _per_gpu(metrics.generate_throughput_tok_s, model.gpu_count),
+                _per_gpu(metrics.input_throughput_tok_s, model.gpu_count),
+                _per_gpu(metrics.rps, model.gpu_count),
+                shlex.join(model.extra_args),
             )
             with self.csv_path.open("a", encoding="utf-8", newline="") as handle:
                 csv.writer(handle).writerow(row)

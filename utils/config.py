@@ -22,6 +22,9 @@ class ConfigError(ValueError):
     """Raised when config.sh contains an invalid or incompatible value."""
 
 
+COMPATIBILITY_SCHEMA_VERSION = 3
+
+
 @dataclass(frozen=True, order=True)
 class BenchmarkCase:
     input_len: int
@@ -108,6 +111,26 @@ class ModelConfig:
     def parallel_mode(self) -> str:
         return f"DP{self.dp}_PP{self.pp}_TP{self.tp}_EP{self.ep}"
 
+    @property
+    def gpu_count(self) -> int:
+        """Return the physical GPU/DCU ranks used by the parallel topology.
+
+        Expert parallelism reuses the TP/DP ranks instead of allocating an
+        additional, independent set of devices, so EP is intentionally not
+        multiplied here. SGLang DP-attention also reuses TP ranks for data
+        parallel attention instead of launching ``dp`` independent TP groups.
+        """
+
+        option_names = {
+            argument.split("=", 1)[0]
+            for argument in self.extra_args
+            if argument.startswith("--")
+        }
+        data_parallel_groups = (
+            1 if "--enable-dp-attention" in option_names else self.dp
+        )
+        return self.tp * self.pp * data_parallel_groups
+
     def compatibility_dict(self) -> dict[str, Any]:
         return {
             "key": self.key,
@@ -119,6 +142,7 @@ class ModelConfig:
             "pp": self.pp,
             "dp": self.dp,
             "ep": self.ep,
+            "gpu_count": self.gpu_count,
             "reasoning_parser": self.reasoning_parser,
             "tool_call_parser": self.tool_call_parser,
             "extra_args": list(self.extra_args),
@@ -348,7 +372,7 @@ class AppConfig:
         runtime: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "schema_version": 2,
+            "schema_version": COMPATIBILITY_SCHEMA_VERSION,
             "model": model.compatibility_dict(),
             "framework": self.framework,
             "gpu_backend": self.gpu_backend,

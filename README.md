@@ -597,28 +597,32 @@ results/<安全模型名>/<安全模型名>_YYYY-MM-DD-HH-MM-SS.csv
 字段和顺序固定为：
 
 ```text
-model,并行模式(dp/pp/tp/ep),input,output,request_rate,max_concurrency,num_prompts,Peak_concurrent_requests,duration_s,rps,generate_throughput_tok_s,total_throughput_tok_s,Peak_output_token_throughput,mean_ttft_ms,p95_ttft_ms,p99_ttft_ms,mean_tpot_ms,p95_tpot_ms,p99_tpot_ms,mean_itl_ms,p95_itl_ms,p99_itl_ms
+model,并行模式(dp/pp/tp/ep),input,output,request_rate,max_concurrency,num_prompts,Peak_concurrent_requests,duration_s,rps,generate_throughput_tok_s,total_throughput_tok_s,Peak_output_token_throughput,mean_ttft_ms,p95_ttft_ms,p99_ttft_ms,mean_tpot_ms,p95_tpot_ms,p99_tpot_ms,mean_itl_ms,p95_itl_ms,p99_itl_ms,total_input_tokens,total_output_tokens,input_throughput_tok_s,gpu_count,per_gpu_total_throughput_tok_s,per_gpu_output_throughput_tok_s,per_gpu_input_throughput_tok_s,per_gpu_qps,server_extra_args
 ```
 
 含义如下：
 
 - `model`：显示名；`并行模式(dp/pp/tp/ep)`：如 `DP1_PP1_TP8_EP8`。
-- `input`、`output`：配置的随机输入和输出 token 长度。
+- `input`、`output`：配置的每请求随机输入和输出目标 token 长度，不是本组实际处理总量。
 - `request_rate`：实际传给 benchmark 的速率。
 - `max_concurrency`、`num_prompts`：配置并发和本组请求数。
 - `Peak_concurrent_requests`：benchmark 实测峰值，不会用 Successful requests 冒充。
-- `duration_s`、`rps`：持续时间和请求吞吐。
-- `generate_throughput_tok_s`、`total_throughput_tok_s`：输出及总 token 吞吐。
+- `duration_s`、`rps`：持续时间和聚合请求吞吐；这里的 `rps` 即整组 QPS。
+- `generate_throughput_tok_s`、`input_throughput_tok_s`、`total_throughput_tok_s`：输出、输入及总 token 吞吐。
 - `Peak_output_token_throughput`：峰值输出 token 吞吐。
 - `mean/p95/p99_ttft_ms`：首 token 延迟。
 - `mean/p95/p99_tpot_ms`：每输出 token 时间。
 - `mean/p95/p99_itl_ms`：token 间延迟。
+- `total_input_tokens`、`total_output_tokens`：本次 benchmark 实际处理的输入、输出 token 汇总值，来自框架结果，不使用 `input/output × num_prompts` 估算。
+- `gpu_count`：本配置实际参与推理的 GPU/DCU 数。通常为 `TP × PP × DP`；EP 复用已有 rank，不重复相乘。SGLang 使用 `--enable-dp-attention` 时 DP 复用 TP rank，因此为 `TP × PP`。
+- `per_gpu_total_throughput_tok_s`、`per_gpu_output_throughput_tok_s`、`per_gpu_input_throughput_tok_s`、`per_gpu_qps`：对应聚合指标除以 `gpu_count` 后的单卡值。
+- `server_extra_args`：当前框架该测试配置的完整 extra args，使用可安全还原参数边界的 shell 形式写入，并固定为最后一列。例如 MTP/NEXTN 的四个 `--speculative-*` 参数会完整保留在这里。
 
 如果当前 benchmark 支持 `--save-result` 和 `--result-filename`，原始 JSON/JSONL 优先保存在 `logs/benchmark/<模型>/raw/` 并作为权威指标来源。没有结构化能力时，文本解析器按完整字段名和正则读取，兼容 `Mean TTFT (ms): 123.45`、`Mean TTFT: 123.45` 和 `Mean TTFT (ms) 123.45`，不依赖空格列位。
 
-持续时间、RPS、输出/总吞吐以及 mean TTFT/TPOT/ITL 是有效行的核心指标；缺少时组合记录为解析失败，不写伪造的 0。当前版本未输出的非核心 percentile/peak 字段保持空白，并在 failures JSONL 中记录 `optional_metrics_missing` 诊断。
+持续时间、RPS、实际输入/输出 token 总量、输入/输出/总吞吐以及 mean TTFT/TPOT/ITL 是有效行的核心指标；缺少时组合记录为解析失败，不写伪造的 0。vLLM 结果没有单独提供输入吞吐时，程序使用同一结果中的 `total_input_tokens / duration_s` 推导。当前版本未输出的非核心 percentile/peak 字段保持空白，并在 failures JSONL 中记录 `optional_metrics_missing` 诊断。
 
-CSV 使用标准库 `csv`，UTF-8 编码。每组成功后立即打开追加、flush 并 `fsync`，中途终止不会丢失之前完成的组合。
+CSV 使用标准库 `csv`，UTF-8 编码。每组成功后立即打开追加、flush 并 `fsync`，中途终止不会丢失之前完成的组合。由于新增的实际 token 和单卡列无法从旧 CSV 可靠恢复，本版本会拒绝向旧表头或旧 compatibility schema 的任务继续追加；请为旧任务保留原产物并开始一个新 run。
 
 ## 日志、状态、失败和 manifest
 

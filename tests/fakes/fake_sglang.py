@@ -182,6 +182,9 @@ def benchmark(argv: Sequence[str], *, vllm_schema: bool = False) -> int:
         "peak_concurrent_requests": float(args.max_concurrency),
         "benchmark_duration": 1.25,
         "request_throughput": 1.6,
+        "total_input_tokens": 160,
+        "total_output_tokens": 50,
+        "input_token_throughput": 128.0,
         "output_token_throughput": 40.0,
         "total_token_throughput": 168.0,
         "peak_output_token_throughput": 44.0,
@@ -202,6 +205,9 @@ def benchmark(argv: Sequence[str], *, vllm_schema: bool = False) -> int:
         output.parent.mkdir(parents=True, exist_ok=True)
         structured_metrics = dict(metrics)
         if vllm_schema:
+            # vLLM persists both token totals but currently derives/prints no
+            # standalone input-throughput field.  Exercise the parser fallback.
+            structured_metrics.pop("input_token_throughput")
             structured_metrics["duration"] = structured_metrics.pop(
                 "benchmark_duration"
             )
@@ -218,7 +224,10 @@ def benchmark(argv: Sequence[str], *, vllm_schema: bool = False) -> int:
     labels = (
         ("Peak concurrent requests", metrics["peak_concurrent_requests"]),
         ("Benchmark duration (s)", metrics["benchmark_duration"]),
+        ("Total input tokens", metrics["total_input_tokens"]),
+        ("Total generated tokens", metrics["total_output_tokens"]),
         ("Request throughput (req/s)", metrics["request_throughput"]),
+        ("Input token throughput (tok/s)", metrics["input_token_throughput"]),
         ("Output token throughput (tok/s)", metrics["output_token_throughput"]),
         ("Total token throughput (tok/s)", metrics["total_token_throughput"]),
         ("Peak output token throughput", metrics["peak_output_token_throughput"]),

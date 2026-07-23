@@ -8,14 +8,14 @@ source "${TEST_ROOT}/config.sh"
 
 add_model_variant \
     "Qwen3.5-27B-experiment-baseline" \
-    "Qwen3.5-27B" \
+    "Qwen3.5-27B-TP4" \
     "${SGLANG_COMMON_ARGS}" \
     "" \
     "Qwen3.5-27B / experiment baseline"
 
 add_model_variant \
     "Qwen3.5-27B-experiment-tuned" \
-    "Qwen3.5-27B" \
+    "Qwen3.5-27B-TP4" \
     "${SGLANG_COMMON_ARGS} --dtype bfloat16 --quantization fp8 --disable-radix-cache --cuda-graph-max-bs 16" \
     "" \
     "Qwen3.5-27B / experiment tuned"
